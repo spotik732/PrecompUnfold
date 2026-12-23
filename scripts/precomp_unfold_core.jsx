@@ -1,0 +1,973 @@
+// PrecompUnfold Core Engine for Adobe After Effects
+// Inline Unfold / Fold of Precomps with full nesting, parenting, track matte,
+// expression, timing, lock, comment, and single-UndoGroup safety.
+
+(function () {
+    var TAG_PREFIX = "[[PU:";
+    var TAG_SUFFIX = "]]";
+    var PROXY_FX_NAME = "[PU] Group Proxy";
+
+    function _installTransparentProxy(headerLyr) {
+        var origFxActive = true;
+        try { origFxActive = !!headerLyr.effectsActive; } catch (e) {}
+        var mutedUserFx = [];
+        try {
+            var parade = headerLyr.property("ADBE Effect Parade");
+            if (parade) {
+                for (var r = parade.numProperties; r >= 1; r--) {
+                    if (parade.property(r).name === PROXY_FX_NAME) {
+                        parade.property(r).remove();
+                    }
+                }
+                if (!origFxActive) {
+                    for (var eIdx = 1; eIdx <= parade.numProperties; eIdx++) {
+                        var ef = parade.property(eIdx);
+                        if (ef.enabled) {
+                            mutedUserFx.push(eIdx);
+                            ef.enabled = false;
+                        }
+                    }
+                    headerLyr.effectsActive = true;
+                }
+                var proxy = parade.addProperty("ADBE Shift Channels");
+                proxy.name = PROXY_FX_NAME;
+                proxy.property(1).setValue(10); // Alpha: Full Off
+                proxy.property(2).setValue(10); // Red: Full Off
+                proxy.property(3).setValue(10); // Green: Full Off
+                proxy.property(4).setValue(10); // Blue: Full Off
+                return { ok: true, fxa: origFxActive ? 1 : 0, mfx: mutedUserFx.join(",") };
+            }
+        } catch (err) {}
+        // Safe fallback if effect cannot be added
+        try { headerLyr.enabled = false; } catch (e2) {}
+        return { ok: false, fxa: origFxActive ? 1 : 0, mfx: "" };
+    }
+
+    function _removeTransparentProxy(headerLyr, hTag) {
+        try {
+            var parade = headerLyr.property("ADBE Effect Parade");
+            if (parade) {
+                for (var r = parade.numProperties; r >= 1; r--) {
+                    if (parade.property(r).name === PROXY_FX_NAME) {
+                        parade.property(r).remove();
+                    }
+                }
+                if (hTag && hTag.mfx && hTag.mfx.length > 0) {
+                    var idxs = hTag.mfx.split(",");
+                    for (var k = 0; k < idxs.length; k++) {
+                        var idxNum = parseInt(idxs[k], 10);
+                        if (!isNaN(idxNum) && idxNum >= 1 && idxNum <= parade.numProperties) {
+                            try { parade.property(idxNum).enabled = true; } catch (e2) {}
+                        }
+                    }
+                }
+            }
+            if (hTag && hTag.fxa === "0") {
+                headerLyr.effectsActive = false;
+            }
+        } catch (e) {}
+    }
+
+    function _stripTag(comment) {
+        if (!comment) return "";
+        var s = String(comment);
+        var idx = s.indexOf(TAG_PREFIX);
+        if (idx === -1) return s;
+        var end = s.indexOf(TAG_SUFFIX, idx);
+        if (end === -1) return s.substring(0, idx);
+        var before = s.substring(0, idx);
+        var after = s.substring(end + TAG_SUFFIX.length);
+        if (before.length > 0 && before.charAt(before.length - 1) === " " && after === "") {
+            before = before.substring(0, before.length - 1);
+        }
+        return before + after;
+    }
+
+    function _appendTag(userComment, tagBody) {
+        var clean = _stripTag(userComment);
+        if (clean.length > 0) {
+            return clean + " " + TAG_PREFIX + tagBody + TAG_SUFFIX;
+        }
+        return TAG_PREFIX + tagBody + TAG_SUFFIX;
+    }
+
+    function _parseTag(comment) {
+        if (!comment) return null;
+        var s = String(comment);
+        var idx = s.indexOf(TAG_PREFIX);
+        if (idx === -1) return null;
+        var end = s.indexOf(TAG_SUFFIX, idx + TAG_PREFIX.length);
+        if (end === -1) return null;
+        var body = s.substring(idx + TAG_PREFIX.length, end);
+        var parts = body.split(";");
+        if (parts.length === 0) return null;
+        var obj = { type: parts[0] };
+        for (var i = 1; i < parts.length; i++) {
+            var eq = parts[i].indexOf("=");
+            if (eq > 0) {
+                obj[parts[i].substring(0, eq)] = parts[i].substring(eq + 1);
+            }
+        }
+        return obj;
+    }
+
+    function _isPrecompLayer(lyr) {
+        try {
+            return !!(lyr && lyr.source && (lyr.source instanceof CompItem));
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function _findCompById(compId) {
+        var idNum = parseInt(compId, 10);
+        if (isNaN(idNum)) return null;
+        var proj = app.project;
+        if (!proj) return null;
+        for (var i = 1; i <= proj.numItems; i++) {
+            var it = proj.item(i);
+            if (it && (it instanceof CompItem) && it.id === idNum) {
+                return it;
+            }
+        }
+        return null;
+    }
+
+    function _findLayerById(comp, layerId) {
+        var idNum = parseInt(layerId, 10);
+        if (!comp || isNaN(idNum)) return null;
+        for (var i = 1; i <= comp.numLayers; i++) {
+            var lyr = comp.layer(i);
+            if (lyr && lyr.id === idNum) return lyr;
+        }
+        return null;
+    }
+
+    function _getTrackMatteInfo(lyr, layerIndex) {
+        var tmType = TrackMatteType.NO_TRACK_MATTE;
+        var tmLayer = null;
+        try {
+            tmType = lyr.trackMatteType;
+        } catch (e) {
+            return { type: TrackMatteType.NO_TRACK_MATTE, matteLayer: null };
+        }
+        if (tmType === TrackMatteType.NO_TRACK_MATTE) {
+            return { type: tmType, matteLayer: null };
+        }
+        try {
+            if (typeof lyr.trackMatteLayer !== "undefined") {
+                tmLayer = lyr.trackMatteLayer;
+            }
+        } catch (e2) {
+            tmLayer = null;
+        }
+        if (!tmLayer && layerIndex > 1) {
+            try {
+                tmLayer = lyr.containingComp.layer(layerIndex - 1);
+            } catch (e3) {}
+        }
+        return { type: tmType, matteLayer: tmLayer };
+    }
+
+    function _applyTrackMatte(lyr, matteLayer, tmType) {
+        if (!lyr || tmType === TrackMatteType.NO_TRACK_MATTE) return;
+        try {
+            if (matteLayer && typeof lyr.setTrackMatte === "function") {
+                lyr.setTrackMatte(matteLayer, tmType);
+                return;
+            }
+        } catch (e) {}
+        try {
+            lyr.trackMatteType = tmType;
+        } catch (e2) {}
+    }
+
+    function _setSafeLocked(lyr, val) {
+        try {
+            if (lyr.locked !== val) lyr.locked = val;
+        } catch (e) {}
+    }
+
+    // Collect & temporarily detach expressions on a property tree (fallback only if copyToComp rejects linked expressions)
+    function _detachExpressionsRec(propGroup, path, savedList) {
+        var n = 0;
+        try { n = propGroup.numProperties; } catch (e) { return; }
+        for (var i = 1; i <= n; i++) {
+            var p = null;
+            try { p = propGroup.property(i); } catch (e2) { continue; }
+            if (!p) continue;
+            var curPath = path.concat([i]);
+            if (p.propertyType === PropertyType.PROPERTY) {
+                try {
+                    if (p.canSetExpression && p.expression && p.expression.length > 0) {
+                        savedList.push({
+                            path: curPath,
+                            expr: p.expression,
+                            enabled: !!p.expressionEnabled
+                        });
+                        p.expression = "";
+                    }
+                } catch (e3) {}
+            } else {
+                _detachExpressionsRec(p, curPath, savedList);
+            }
+        }
+    }
+
+    function _restoreExpressions(rootLyr, savedList) {
+        for (var k = 0; k < savedList.length; k++) {
+            var item = savedList[k];
+            var cur = rootLyr;
+            for (var s = 0; s < item.path.length; s++) {
+                try { cur = cur.property(item.path[s]); } catch (e) { cur = null; break; }
+                if (!cur) break;
+            }
+            if (cur) {
+                try {
+                    cur.expression = item.expr;
+                    cur.expressionEnabled = item.enabled;
+                } catch (e2) {}
+            }
+        }
+    }
+
+    // Safely copy srcLyr into destComp while an UndoGroup is open:
+    // 1. Temporarily clears srcLyr.parent (AE forbids copyToComp with parent inside UndoGroup)
+    // 2. Falls back to temporarily detaching expressions if AE complains about linked expressions
+    // 3. Identifies the exact copied layer by new layer.id (never assumes index 1!)
+    function _copyLayerToCompSafe(srcLyr, destComp) {
+        var seen = {};
+        var i;
+        for (i = 1; i <= destComp.numLayers; i++) {
+            seen[destComp.layer(i).id] = true;
+        }
+
+        var wasLocked = !!srcLyr.locked;
+        if (wasLocked) _setSafeLocked(srcLyr, false);
+
+        var savedParent = null;
+        try { savedParent = srcLyr.parent; } catch (e) { savedParent = null; }
+        if (savedParent) {
+            try { srcLyr.setParentWithJump(null); } catch (e2) {}
+        }
+
+        var detachedExprs = null;
+        var copyErr = null;
+        try {
+            srcLyr.copyToComp(destComp);
+        } catch (err1) {
+            // Retry with expressions temporarily detached (AE sometimes blocks linked expressions inside UndoGroup)
+            detachedExprs = [];
+            _detachExpressionsRec(srcLyr, [], detachedExprs);
+            try {
+                srcLyr.copyToComp(destComp);
+            } catch (err2) {
+                copyErr = err2;
+            }
+        }
+
+        // Restore source layer immediately without modifying local transform values
+        if (detachedExprs && detachedExprs.length > 0) {
+            _restoreExpressions(srcLyr, detachedExprs);
+        }
+        if (savedParent) {
+            try { srcLyr.setParentWithJump(savedParent); } catch (e3) {}
+        }
+        if (wasLocked) _setSafeLocked(srcLyr, true);
+
+        if (copyErr) throw copyErr;
+
+        // Locate exact newly created layer by ID
+        var newLyr = null;
+        for (i = 1; i <= destComp.numLayers; i++) {
+            var cand = destComp.layer(i);
+            if (!seen[cand.id]) {
+                newLyr = cand;
+                break;
+            }
+        }
+
+        if (newLyr && detachedExprs && detachedExprs.length > 0) {
+            var newWasLocked = !!newLyr.locked;
+            if (newWasLocked) _setSafeLocked(newLyr, false);
+            _restoreExpressions(newLyr, detachedExprs);
+            if (newWasLocked) _setSafeLocked(newLyr, true);
+        }
+
+        return newLyr;
+    }
+
+    // Compute exact span (last owned layer index) of an expanded Header layer at hIdx.
+    function _findHeaderBlockEnd(comp, hIdx, gid) {
+        var owned = {};
+        owned[gid] = true;
+        var lastIdx = hIdx;
+        var n = comp.numLayers;
+        for (var i = hIdx + 1; i <= n; i++) {
+            var tag = _parseTag(comp.layer(i).comment);
+            if (!tag) continue;
+            if (tag.type === "C" && tag.gid && owned[tag.gid]) {
+                lastIdx = i;
+            } else if (tag.type === "H" && tag.pgid && owned[tag.pgid]) {
+                if (tag.gid) owned[tag.gid] = true;
+                lastIdx = i;
+            }
+        }
+        return lastIdx;
+    }
+
+    function _findOtherOpenHeaderForComp(comp, compId, excludeLayerId) {
+        var cidStr = String(compId);
+        for (var i = 1; i <= comp.numLayers; i++) {
+            var lyr = comp.layer(i);
+            if (lyr.id === excludeLayerId) continue;
+            var tag = _parseTag(lyr.comment);
+            if (tag && tag.type === "H" && tag.cid === cidStr) {
+                return lyr;
+            }
+        }
+        return null;
+    }
+
+    function _makeGroupId(layerId) {
+        var rnd = Math.floor(Math.random() * 90000 + 10000);
+        return "g" + layerId + "_" + rnd;
+    }
+
+    // =========================================================================
+    // UNFOLD: Expand a precomp layer inline directly below itself
+    // Assumes caller holds an open UndoGroup!
+    // =========================================================================
+    function _unfoldPrecomp(comp, headerLyr) {
+        if (!_isPrecompLayer(headerLyr)) {
+            return { ok: false, error: "Selected layer is not a precomp" };
+        }
+        var existingTag = _parseTag(headerLyr.comment);
+        if (existingTag && existingTag.type === "H") {
+            return { ok: false, error: "Already unfolded" };
+        }
+
+        var srcComp = headerLyr.source;
+        if (srcComp.id === comp.id) {
+            return { ok: false, error: "Cannot unfold recursive self-reference" };
+        }
+
+        var otherOpen = _findOtherOpenHeaderForComp(comp, srcComp.id, headerLyr.id);
+        if (otherOpen) {
+            var fRes = _foldPrecomp(comp, otherOpen);
+            if (!fRes.ok) return fRes;
+            headerLyr = _findLayerById(comp, headerLyr.id);
+            if (!headerLyr) return { ok: false, error: "Header lost after sibling fold" };
+        }
+
+        var outerPgid = (existingTag && existingTag.type === "C" && existingTag.gid) ? existingTag.gid : "";
+        var outerHp = (existingTag && existingTag.type === "C" && existingTag.hp) ? existingTag.hp : "0";
+
+        var gid = _makeGroupId(headerLyr.id);
+        var dt = headerLyr.startTime;
+        var origEnabled = headerLyr.enabled ? 1 : 0;
+        var origAudio = 0;
+        try { origAudio = headerLyr.audioEnabled ? 1 : 0; } catch (e) {}
+        var origLocked = headerLyr.locked ? 1 : 0;
+
+        _setSafeLocked(headerLyr, false);
+
+        var numSrc = srcComp.numLayers;
+        var meta = [];
+        var i;
+        for (i = 1; i <= numSrc; i++) {
+            var sLyr = srcComp.layer(i);
+            var pIdx = 0;
+            try { pIdx = sLyr.parent ? sLyr.parent.index : 0; } catch (e) { pIdx = 0; }
+            var tmInfo = _getTrackMatteInfo(sLyr, i);
+            var tmIdx = 0;
+            if (tmInfo.matteLayer) {
+                try { tmIdx = tmInfo.matteLayer.index; } catch (e2) { tmIdx = 0; }
+            }
+            meta.push({
+                src: sLyr,
+                parentIdx: pIdx,
+                wasLocked: !!sLyr.locked,
+                tmType: tmInfo.type,
+                tmIdx: tmIdx,
+                origComment: sLyr.comment || ""
+            });
+        }
+
+        // Safely copy all source layers into parent comp (by ID, independent of insertion index!)
+        var copied = new Array(numSrc);
+        for (i = 0; i < numSrc; i++) {
+            copied[i] = _copyLayerToCompSafe(meta[i].src, comp);
+            if (!copied[i]) {
+                return { ok: false, error: "Failed to copy layer " + (i + 1) };
+            }
+            _setSafeLocked(copied[i], false);
+        }
+
+        // Place copied layers directly after headerLyr in exact order 0..numSrc-1
+        for (i = numSrc - 1; i >= 0; i--) {
+            copied[i].moveAfter(headerLyr);
+        }
+
+        // Apply time shift rigidly (layer bar + keyframes + markers)
+        if (Math.abs(dt) > 1e-7) {
+            for (i = 0; i < numSrc; i++) {
+                try {
+                    copied[i].startTime = copied[i].startTime + dt;
+                } catch (e) {}
+            }
+        }
+
+        // Restore internal parenting + attach top-level children to headerLyr using setParentWithJump
+        // (keeps exact numeric local coordinates & keyframes intact so children jump into headerLyr's space!)
+        var hpFlags = new Array(numSrc);
+        for (i = 0; i < numSrc; i++) {
+            hpFlags[i] = 0;
+            if (meta[i].parentIdx > 0 && meta[i].parentIdx <= numSrc) {
+                try {
+                    copied[i].setParentWithJump(copied[meta[i].parentIdx - 1]);
+                } catch (e) {}
+            } else {
+                try {
+                    copied[i].setParentWithJump(headerLyr);
+                    if (copied[i].parent === headerLyr) {
+                        hpFlags[i] = 1;
+                    }
+                } catch (e) {
+                    hpFlags[i] = 0;
+                }
+            }
+        }
+
+        // Restore internal Track Mattes
+        for (i = 0; i < numSrc; i++) {
+            if (meta[i].tmType !== TrackMatteType.NO_TRACK_MATTE && meta[i].tmIdx > 0 && meta[i].tmIdx <= numSrc) {
+                _applyTrackMatte(copied[i], copied[meta[i].tmIdx - 1], meta[i].tmType);
+            }
+        }
+
+        // Tag children and restore lock state
+        for (i = 0; i < numSrc; i++) {
+            var cTag = "C;gid=" + gid + ";hp=" + hpFlags[i];
+            try {
+                copied[i].comment = _appendTag(meta[i].origComment, cTag);
+            } catch (e) {}
+            if (meta[i].wasLocked) {
+                _setSafeLocked(copied[i], true);
+            }
+        }
+
+        // Keep headerLyr.enabled ON so its bounding box & transform handles stay live
+        // in the Comp Viewer; zero out its rendered RGBA cleanly via temporary Shift Channels proxy.
+        var pxInfo = _installTransparentProxy(headerLyr);
+        try { if (headerLyr.hasAudio) headerLyr.audioEnabled = false; } catch (e) {}
+
+        var hTag = "H;gid=" + gid +
+            ";cid=" + srcComp.id +
+            ";dt=" + dt.toFixed(9) +
+            ";ev=" + origEnabled +
+            ";ea=" + origAudio +
+            ";lk=" + origLocked +
+            ";px=" + (pxInfo.ok ? 1 : 0) +
+            ";fxa=" + pxInfo.fxa +
+            ";mfx=" + pxInfo.mfx +
+            ";pgid=" + outerPgid +
+            ";pwas=" + outerHp;
+        headerLyr.comment = _appendTag(headerLyr.comment, hTag);
+        if (origLocked) _setSafeLocked(headerLyr, true);
+
+        return { ok: true, action: "unfold", gid: gid, count: numSrc };
+    }
+
+    // =========================================================================
+    // FOLD: Pack unfolded child layers back into the precomp and re-enable header
+    // Assumes caller holds an open UndoGroup!
+    // =========================================================================
+    function _foldPrecomp(comp, headerLyr) {
+        var hTag = _parseTag(headerLyr.comment);
+        if (!hTag || hTag.type !== "H" || !hTag.gid) {
+            return { ok: false, error: "Layer is not an unfolded precomp header" };
+        }
+
+        var destComp = null;
+        if (_isPrecompLayer(headerLyr)) {
+            destComp = headerLyr.source;
+        }
+        if (!destComp && hTag.cid) {
+            destComp = _findCompById(hTag.cid);
+        }
+        if (!destComp) {
+            return { ok: false, error: "Target precomp not found" };
+        }
+
+        var headerId = headerLyr.id;
+        var gid = hTag.gid;
+        var dt = parseFloat(hTag.dt);
+        if (isNaN(dt)) dt = headerLyr.startTime;
+
+        // 1. Recursively fold any nested expanded headers inside our block first
+        var guard = 0;
+        while (guard++ < 64) {
+            headerLyr = _findLayerById(comp, headerId);
+            if (!headerLyr) return { ok: false, error: "Header lost during nested fold" };
+            var hIdx = headerLyr.index;
+            var bEnd = _findHeaderBlockEnd(comp, hIdx, gid);
+            var nestedHeader = null;
+            for (var scan = hIdx + 1; scan <= bEnd; scan++) {
+                var st = _parseTag(comp.layer(scan).comment);
+                if (st && st.type === "H") {
+                    nestedHeader = comp.layer(scan);
+                    break;
+                }
+            }
+            if (!nestedHeader) break;
+            var nRes = _foldPrecomp(comp, nestedHeader);
+            if (!nRes.ok) return nRes;
+        }
+
+        // Re-resolve header & block after nested folds
+        headerLyr = _findLayerById(comp, headerId);
+        if (!headerLyr) return { ok: false, error: "Header lost" };
+        var headerIdx = headerLyr.index;
+        var blockEnd = _findHeaderBlockEnd(comp, headerIdx, gid);
+
+        var children = [];
+        var i;
+        for (i = headerIdx + 1; i <= blockEnd; i++) {
+            children.push(comp.layer(i));
+        }
+
+        var M = children.length;
+        var childMeta = [];
+        var idToLocalIdx = {};
+        for (i = 0; i < M; i++) {
+            idToLocalIdx[children[i].id] = i;
+        }
+
+        // Capture metadata & convert newly created untagged unparented layers into headerLyr space
+        _setSafeLocked(headerLyr, false);
+        for (i = 0; i < M; i++) {
+            var cLyr = children[i];
+            var wasLocked = !!cLyr.locked;
+            _setSafeLocked(cLyr, false);
+            var cTag = _parseTag(cLyr.comment);
+
+            var curParent = null;
+            try { curParent = cLyr.parent; } catch (e) { curParent = null; }
+            if (!cTag && !curParent) {
+                // Convert newly drawn untagged CompA layer into headerLyr's local space (preserving visual placement)
+                try {
+                    cLyr.parent = headerLyr;
+                    curParent = cLyr.parent;
+                } catch (e2) {}
+            }
+
+            var relParent = -1;
+            if (curParent && curParent.id !== headerId) {
+                if (typeof idToLocalIdx[curParent.id] !== "undefined") {
+                    relParent = idToLocalIdx[curParent.id];
+                }
+            }
+
+            var tmInfo = _getTrackMatteInfo(cLyr, cLyr.index);
+            var tmRelIdx = -1;
+            if (tmInfo.matteLayer && typeof idToLocalIdx[tmInfo.matteLayer.id] !== "undefined") {
+                tmRelIdx = idToLocalIdx[tmInfo.matteLayer.id];
+            }
+
+            childMeta.push({
+                lyr: cLyr,
+                wasLocked: wasLocked,
+                relParent: relParent,
+                tmType: tmInfo.type,
+                tmRelIdx: tmRelIdx,
+                cleanComment: _stripTag(cLyr.comment)
+            });
+        }
+
+        // Record existing old layers in destComp by ID before copying
+        var oldIds = [];
+        for (i = 1; i <= destComp.numLayers; i++) {
+            oldIds.push(destComp.layer(i).id);
+        }
+
+        // Safely copy children into destComp
+        var newCopies = new Array(M);
+        for (i = 0; i < M; i++) {
+            newCopies[i] = _copyLayerToCompSafe(childMeta[i].lyr, destComp);
+            if (!newCopies[i]) {
+                return { ok: false, error: "Failed to copy child back to precomp" };
+            }
+            _setSafeLocked(newCopies[i], false);
+        }
+
+        // Order newCopies at top of destComp in exact order 0..M-1
+        for (i = M - 1; i >= 0; i--) {
+            newCopies[i].moveToBeginning();
+        }
+
+        // Adjust timing & strip tags on new copies inside destComp
+        for (i = 0; i < M; i++) {
+            var dst = newCopies[i];
+            try { dst.comment = childMeta[i].cleanComment; } catch (e) {}
+            if (Math.abs(dt) > 1e-7) {
+                try { dst.startTime = dst.startTime - dt; } catch (e2) {}
+            }
+        }
+
+        // Restore internal parenting in destComp (preserving local coordinates & keyframes!)
+        for (i = 0; i < M; i++) {
+            if (childMeta[i].relParent >= 0) {
+                try { newCopies[i].setParentWithJump(newCopies[childMeta[i].relParent]); } catch (e) {}
+            } else {
+                try { newCopies[i].setParentWithJump(null); } catch (e2) {}
+            }
+        }
+
+        // Restore internal Track Mattes in destComp
+        for (i = 0; i < M; i++) {
+            if (childMeta[i].tmType !== TrackMatteType.NO_TRACK_MATTE && childMeta[i].tmRelIdx >= 0) {
+                _applyTrackMatte(newCopies[i], newCopies[childMeta[i].tmRelIdx], childMeta[i].tmType);
+            }
+        }
+
+        // Restore lock states in destComp
+        for (i = 0; i < M; i++) {
+            if (childMeta[i].wasLocked) {
+                _setSafeLocked(newCopies[i], true);
+            }
+        }
+
+        // Delete old layers in destComp by saved ID
+        for (i = oldIds.length - 1; i >= 0; i--) {
+            var oldLyr = _findLayerById(destComp, oldIds[i]);
+            if (oldLyr) {
+                _setSafeLocked(oldLyr, false);
+                oldLyr.remove();
+            }
+        }
+
+        // Remove temporary unfolded copies from parent comp
+        for (i = M - 1; i >= 0; i--) {
+            var tmpLyr = childMeta[i].lyr;
+            if (tmpLyr) {
+                _setSafeLocked(tmpLyr, false);
+                tmpLyr.remove();
+            }
+        }
+
+        // Restore header layer proxy, visibility, audio, comment, and lock state
+        headerLyr = _findLayerById(comp, headerId);
+        if (headerLyr) {
+            _setSafeLocked(headerLyr, false);
+            _removeTransparentProxy(headerLyr, hTag);
+            var origEa = (hTag.ea === "0") ? false : true;
+            var origLk = (hTag.lk === "1") ? true : false;
+            if (hTag.px !== "1") {
+                // Backwards compatibility for headers unfolded before transparent proxy mode
+                var origEv = (hTag.ev === "0") ? false : true;
+                try { headerLyr.enabled = origEv; } catch (e) {}
+            }
+            try { if (headerLyr.hasAudio) headerLyr.audioEnabled = origEa; } catch (e2) {}
+
+            var cleanUser = _stripTag(headerLyr.comment);
+            if (hTag.pgid && hTag.pgid.length > 0) {
+                var pwas = hTag.pwas ? hTag.pwas : "1";
+                headerLyr.comment = _appendTag(cleanUser, "C;gid=" + hTag.pgid + ";hp=" + pwas);
+            } else {
+                headerLyr.comment = cleanUser;
+            }
+            if (origLk) _setSafeLocked(headerLyr, true);
+        }
+
+        return { ok: true, action: "fold", gid: gid, count: M };
+    }
+
+    // =========================================================================
+    // PUBLIC ENTRYPOINTS (Single UndoGroup, never return inside try/catch!)
+    // =========================================================================
+
+    $.global.__PU_toggleByLayerID = function (compItemId, layerId, allowMulti) {
+        var out = "ERR:unknown";
+        var undoOpen = false;
+        try {
+            var comp = _findCompById(compItemId);
+            if (!comp) {
+                var act = app.project ? app.project.activeItem : null;
+                if (act && (act instanceof CompItem)) comp = act;
+            }
+            if (!comp) {
+                out = "ERR:no_comp";
+            } else {
+                var target = _findLayerById(comp, layerId);
+                if (!target) {
+                    out = "ERR:no_layer";
+                } else {
+                    var targetTag = _parseTag(target.comment);
+                    var wantFold = !!(targetTag && targetTag.type === "H");
+
+                    var targetIds = [target.id];
+                    if (allowMulti && target.selected && comp.selectedLayers && comp.selectedLayers.length > 1) {
+                        var sel = comp.selectedLayers;
+                        targetIds = [];
+                        for (var s = 0; s < sel.length; s++) {
+                            var sl = sel[s];
+                            var st = _parseTag(sl.comment);
+                            var isOpen = !!(st && st.type === "H");
+                            if (wantFold && isOpen) {
+                                targetIds.push(sl.id);
+                            } else if (!wantFold && !isOpen && _isPrecompLayer(sl)) {
+                                targetIds.push(sl.id);
+                            }
+                        }
+                        if (targetIds.length === 0) targetIds = [target.id];
+                    }
+
+                    app.beginUndoGroup(wantFold ? "PrecompUnfold: Fold" : "PrecompUnfold: Unfold");
+                    undoOpen = true;
+
+                    var doneCount = 0;
+                    var lastErr = "";
+                    for (var k = targetIds.length - 1; k >= 0; k--) {
+                        var cur = _findLayerById(comp, targetIds[k]);
+                        if (!cur) continue;
+                        var res = wantFold ? _foldPrecomp(comp, cur) : _unfoldPrecomp(comp, cur);
+                        if (res.ok) {
+                            doneCount++;
+                        } else if (res.error) {
+                            lastErr = res.error;
+                        }
+                    }
+
+                    var finalTarget = _findLayerById(comp, layerId);
+                    if (finalTarget && targetIds.length === 1) {
+                        try {
+                            for (var d = 1; d <= comp.numLayers; d++) {
+                                if (comp.layer(d).selected) comp.layer(d).selected = false;
+                            }
+                            finalTarget.selected = true;
+                        } catch (eSel) {}
+                    }
+
+                    out = (doneCount > 0) ? ("OK:" + (wantFold ? "fold" : "unfold") + ":" + doneCount) : ("ERR:" + (lastErr || "noop"));
+                }
+            }
+        } catch (err) {
+            out = "ERR:" + String(err);
+        } finally {
+            if (undoOpen) {
+                try { app.endUndoGroup(); } catch (eEnd) {}
+            }
+        }
+        return out;
+    };
+
+    $.global.__PU_toggleSelected = function () {
+        var out = "ERR:unknown";
+        var undoOpen = false;
+        try {
+            var comp = app.project ? app.project.activeItem : null;
+            if (!comp || !(comp instanceof CompItem)) {
+                out = "ERR:no_comp";
+            } else {
+                var sel = comp.selectedLayers;
+                if (!sel || sel.length === 0) {
+                    out = "ERR:no_selection";
+                } else {
+                    var precompIds = [];
+                    var anyOpen = false;
+                    for (var i = 0; i < sel.length; i++) {
+                        var lyr = sel[i];
+                        var tag = _parseTag(lyr.comment);
+                        if (tag && tag.type === "H") {
+                            precompIds.push({ id: lyr.id, open: true });
+                            anyOpen = true;
+                        } else if (_isPrecompLayer(lyr)) {
+                            precompIds.push({ id: lyr.id, open: false });
+                        }
+                    }
+                    if (precompIds.length === 0 && sel.length === 1) {
+                        var cTag = _parseTag(sel[0].comment);
+                        if (cTag && cTag.type === "C" && cTag.gid) {
+                            for (var h = 1; h <= comp.numLayers; h++) {
+                                var ht = _parseTag(comp.layer(h).comment);
+                                if (ht && ht.type === "H" && ht.gid === cTag.gid) {
+                                    precompIds.push({ id: comp.layer(h).id, open: true });
+                                    anyOpen = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (precompIds.length === 0) {
+                        out = "ERR:no_precomp";
+                    } else {
+                        app.beginUndoGroup(anyOpen ? "PrecompUnfold: Fold" : "PrecompUnfold: Unfold");
+                        undoOpen = true;
+
+                        var done = 0;
+                        for (var k = precompIds.length - 1; k >= 0; k--) {
+                            var cur = _findLayerById(comp, precompIds[k].id);
+                            if (!cur) continue;
+                            var res = anyOpen
+                                ? (precompIds[k].open ? _foldPrecomp(comp, cur) : { ok: false })
+                                : (!precompIds[k].open ? _unfoldPrecomp(comp, cur) : { ok: false });
+                            if (res.ok) done++;
+                        }
+                        out = "OK:" + (anyOpen ? "fold" : "unfold") + ":" + done;
+                    }
+                }
+            }
+        } catch (err) {
+            out = "ERR:" + String(err);
+        } finally {
+            if (undoOpen) {
+                try { app.endUndoGroup(); } catch (eEnd) {}
+            }
+        }
+        return out;
+    };
+
+    $.global.__PU_foldAll = function () {
+        var out = "ERR:unknown";
+        var undoOpen = false;
+        try {
+            var comp = app.project ? app.project.activeItem : null;
+            if (!comp || !(comp instanceof CompItem)) {
+                out = "ERR:no_comp";
+            } else {
+                var topIds = [];
+                for (var i = 1; i <= comp.numLayers; i++) {
+                    var lyr = comp.layer(i);
+                    var tag = _parseTag(lyr.comment);
+                    if (tag && tag.type === "H" && (!tag.pgid || tag.pgid === "")) {
+                        topIds.push(lyr.id);
+                    }
+                }
+                if (topIds.length === 0) {
+                    for (var j = 1; j <= comp.numLayers; j++) {
+                        var t2 = _parseTag(comp.layer(j).comment);
+                        if (t2 && t2.type === "H") topIds.push(comp.layer(j).id);
+                    }
+                }
+                if (topIds.length === 0) {
+                    out = "OK:foldall:0";
+                } else {
+                    app.beginUndoGroup("PrecompUnfold: Fold All");
+                    undoOpen = true;
+                    var count = 0;
+                    for (var k = topIds.length - 1; k >= 0; k--) {
+                        var hLyr = _findLayerById(comp, topIds[k]);
+                        if (!hLyr) continue;
+                        var r = _foldPrecomp(comp, hLyr);
+                        if (r.ok) count++;
+                    }
+                    out = "OK:foldall:" + count;
+                }
+            }
+        } catch (err) {
+            out = "ERR:" + String(err);
+        } finally {
+            if (undoOpen) {
+                try { app.endUndoGroup(); } catch (eEnd) {}
+            }
+        }
+        return out;
+    };
+
+    // Fast structural scan for C++ AEGP renderer
+    $.global.__PU_scanComp = function (compItemId) {
+        try {
+            var comp = compItemId ? _findCompById(compItemId) : null;
+            if (!comp) {
+                var act = app.project ? app.project.activeItem : null;
+                if (act && (act instanceof CompItem)) comp = act;
+            }
+            if (!comp) return "";
+
+            var n = comp.numLayers;
+            var tags = new Array(n + 1);
+            var headers = [];
+            var gidToHeader = {};
+
+            for (var i = 1; i <= n; i++) {
+                var lyr = comp.layer(i);
+                var tag = _parseTag(lyr.comment);
+                tags[i] = tag;
+                if (tag && tag.type === "H" && tag.gid) {
+                    var hObj = {
+                        idx: i,
+                        id: lyr.id,
+                        gid: tag.gid,
+                        pgid: tag.pgid || "",
+                        label: lyr.label,
+                        endIdx: i,
+                        depth: 0
+                    };
+                    headers.push(hObj);
+                    gidToHeader[tag.gid] = hObj;
+                }
+            }
+
+            for (var h = 0; h < headers.length; h++) {
+                var curH = headers[h];
+                curH.endIdx = _findHeaderBlockEnd(comp, curH.idx, curH.gid);
+                var d = 0;
+                var p = curH.pgid;
+                var safety = 0;
+                while (p && gidToHeader[p] && safety++ < 16) {
+                    d++;
+                    p = gidToHeader[p].pgid;
+                }
+                curH.depth = d;
+            }
+
+            var lines = ["COMP|" + comp.id];
+            for (var g = 0; g < headers.length; g++) {
+                var gh = headers[g];
+                lines.push("GRP|" + gh.gid + "|" + gh.id + "|" + gh.depth + "|" + gh.label + "|" + gh.idx + "|" + gh.endIdx);
+            }
+
+            for (var r = 1; r <= n; r++) {
+                var rl = comp.layer(r);
+                var rTag = tags[r];
+                var isPre = _isPrecompLayer(rl) ? 1 : 0;
+                var isHdr = (rTag && rTag.type === "H") ? 1 : 0;
+                var maxDepth = -1;
+                var innerGid = "";
+                var innerLabel = rl.label;
+                var enclosingCount = 0;
+
+                for (var g2 = 0; g2 < headers.length; g2++) {
+                    var hg = headers[g2];
+                    if (r >= hg.idx && r <= hg.endIdx) {
+                        enclosingCount++;
+                        if (hg.depth > maxDepth) {
+                            maxDepth = hg.depth;
+                            innerGid = hg.gid;
+                            innerLabel = hg.label;
+                        }
+                    }
+                }
+
+                var indentDepth = 0;
+                if (isHdr) {
+                    indentDepth = (maxDepth >= 0) ? maxDepth : 0;
+                } else if (enclosingCount > 0) {
+                    indentDepth = maxDepth + 1;
+                }
+
+                if (isPre || isHdr || enclosingCount > 0) {
+                    lines.push("LYR|" + rl.id + "|" + r + "|" + isPre + "|" + isHdr + "|" + indentDepth + "|" + innerGid + "|" + innerLabel);
+                }
+            }
+
+            return lines.join("\n");
+        } catch (e) {
+            return "";
+        }
+    };
+
+    $.global.__PU_CORE_VERSION = 2;
+})();

@@ -1,0 +1,5 @@
+build/
+*.aep
+Adobe After Effects Auto-Save/
+.DS_Store
+*.log
