@@ -40,11 +40,14 @@
   - При разворачивании внутренние слои прекомпоза вставляются прямо под его заголовком с точным сохранением порядка, `startTime` (включая все ключевые кадры и маркеры), внутреннего `parenting`, **Track Matte** (включая произвольные слои AE 2023+), **выражений (`expressions`)**, статуса `locked` и пользовательских комментариев;
   - **Движение открытой папки целиком:** заголовок прекомпоза остаётся видимым (`enabled = true`) с живой рамкой трансформации, хэндлами и якорем во вьюпорте, а двойной рендер подавляется временным служебным эффектом `[PU] Group Proxy` (`Shift Channels` -> RGBA `Full Off`), который автоматически удаляется при сворачивании;
   - **Поддержка многоуровневой вложенности:** можно разворачивать прекомпоз внутри уже развёрнутого прекомпоза на любую глубину; сворачивание внешнего прекомпоза автоматически и рекурсивно собирает все внутренние;
-  - **Новые слои внутри открытой папки:** созданный или продублированный внутри развёрнутого блока слой при сворачивании переводится в локальные координаты прекомпоза и запаковывается внутрь.
-- **Нативный визуал прямо в Timeline After Effects (macOS `arm64`):**
+  - **Собрать выделенные в открытую папку (`Option + G` / `Alt + G`):** одним хоткеем создаёт прекомпоз из выделенных слоёв и сразу оставляет его развёрнутым в таймлайне за один шаг `Undo` (поддерживает создание вложенных папок прямо внутри уже открытой папки);
+  - **Новые и перетаскиваемые слои внутри открытой папки:** созданный, продублированный или перетащенный внутрь открытой папки слой сразу закрепляется за ней — слои внутри можно свободно менять местами в любом порядке, а при сворачивании всё переводится в локальные координаты прекомпоза и запаковывается внутрь.
+- **Нативный визуал и интерактив прямо в Timeline After Effects (macOS `arm64`):**
   - Векторные **иконки папок** у каждого прекомпоза (закрытая у свёрнутого, открытая с наклонной створкой у развёрнутого) в тон его Label-цвета;
   - **Реальные пиксельные отступы** (`+14 px` на каждый уровень вложенности) без изменения имён слоёв — поле переименования по `Enter` тоже сдвигается ровно по отступу;
-  - **Тонкие цветные рамки (`1 физ. пиксель` на Retina)** и мягкая полупрозрачная заливка по точному Label-цвету из настроек AE — не перекрывают правые свитчи, поддерживают многоуровневую вложенность и аккуратно обрезаются при скролле.
+  - **Тонкие цветные рамки (`1 физ. пиксель` на Retina)** и мягкая полупрозрачная заливка по точному Label-цвету из настроек AE — не перекрывают правые свитчи, поддерживают многоуровневую вложенность и аккуратно обрезаются при скролле;
+  - **Drag & Drop на закрытую папку:** перетащи один или несколько слоёв прямо на центр строки закрытого прекомпоза — папка подсветится и визуально приоткроется, а при отпускании слои сразу перенесутся внутрь неё с точной компенсацией позиции, времени (`startTime`), `parenting` и `Track Matte` (с защитой от циклических ссылок и одним шагом `Undo`);
+  - **Hover-превью закрытой папки (`Option + наведение` на иконку папки):** мгновенно показывает нативную миниатюру текущего кадра прекомпоза с названием, разрешением, числом слоёв и таймкодом через нативный `AEGP_RenderSuite5` (с LRU-кэшированием кадров и прозрачной шахматкой).
 - **Надёжность, Undo и переносимость проектов:**
   - Каждая операция (`Unfold`, `Fold`, `Fold All`) выполняется в едином **`UndoGroup`** — `Cmd + Z` / `Ctrl + Z` откатывает всё за один шаг;
   - Развёрнутое состояние хранится в компактных метаданных комментариев (`[[PU:...]]`) и полностью переживает сохранение, закрытие и повторное открытие `.aep`;
@@ -58,12 +61,14 @@
 | Возможность | macOS Apple Silicon (`arm64`) | Windows (`x64`) |
 | --- | :---: | :---: |
 | Inline `Unfold` / `Fold` / `Fold All` + вложенные прекомпозы | ✅ | ✅ |
+| Собрать выделенные слои в открытую папку (`Option + G` / `Alt + G`) | ✅ | ✅ |
 | Живое движение открытой папки во вьюпорте (`[PU] Group Proxy`) | ✅ | ✅ |
 | Единый шаг `Undo`, Track Matte, parenting, expressions, сохранение `.aep` | ✅ | ✅ |
-| Хоткеи (`Option + E` / `Alt + E`, `Shift` для `Fold All`, EN/RU раскладки) | ✅ | ✅ |
+| Хоткеи (`Option + E` / `Alt + E`, `Option + G` / `Alt + G`, EN/RU раскладки) | ✅ | ✅ |
 | Пункты в меню `Layer → PrecompUnfold` | ✅ | ✅ |
 | Самодостаточный бинарник (без сторонних DLL и без SDK) | ✅ `.plugin` | ✅ `.aex` |
 | Нативная отрисовка папок, отступов `+14 px` и 1px-рамок в Timeline | ✅ *(AE 2025 25.1)* | ⏳ *(в планах)* |
+| Drag & Drop слоёв на закрытую папку + `Option + Hover` превью кадра | ✅ *(AE 2025 25.1)* | ⏳ *(в планах)* |
 
 > На Windows `x64` плагин работает как полностью автономный `PrecompUnfold.aex` со встроенным движком, меню и хоткеями `Alt + E` / `Alt + Shift + E`. Нативные хуки отрисовки таймлайна пока доступны только на macOS `arm64`, так как для Windows требуется сверка MSVC vtable-смещений по бинарнику Windows `AfterFXLib.dll`.
 
@@ -172,13 +177,17 @@ AE_SDK_DIR=~/Developer/AfterEffectsSDK/Examples ./scripts/build_win_cross.sh
 | Действие | Платформа | Результат |
 | --- | --- | --- |
 | **Одиночный клик по иконке папки** | macOS | Развернуть / свернуть прекомпоз прямо в таймлайне (при мультивыделении переключает сразу все выделенные) |
+| **Перетащить слой(и) на центр строки закрытой папки** | macOS | Перенести выделенные слои сразу внутрь закрытого прекомпоза с сохранением позиции и тайминга (края строки работают как обычная перестановка) |
+| **`Option + наведение` на иконку закрытой папки** | macOS | Всплывающее живое превью текущего кадра прекомпоза (имя, размер, число слоёв, таймкод) |
 | **`Option + двойной клик`** по строке прекомпоза | macOS | Развернуть / свернуть прекомпоз inline |
 | **Обычный двойной клик** по прекомпозу | macOS / Win | Стандартное поведение AE — открыть прекомпоз в отдельной вкладке |
 | **`Option + E`** *(macOS)* / **`Alt + E`** *(Windows)* — EN/RU | macOS / Win | Развернуть / свернуть выделенный прекомпоз (или свернуть родительский, если выделен вложенный слой) |
+| **`Option + G`** *(macOS)* / **`Alt + G`** *(Windows)* — EN/RU | macOS / Win | Собрать выделенные слои в новый прекомпоз и сразу оставить его открытой папкой |
 | **`Option + Shift + E`** *(macOS)* / **`Alt + Shift + E`** *(Windows)* | macOS / Win | Свернуть все развёрнутые прекомпозы в активной композиции (`Fold All`) |
 | **`Layer → PrecompUnfold: Toggle Precomp Inline`** | macOS / Win | Развернуть / свернуть выделенный прекомпоз из меню |
+| **`Layer → PrecompUnfold: Group Selected into Open Folder`** | macOS / Win | Собрать выделенные слои в открытую папку из меню |
 | **`Layer → PrecompUnfold: Fold All Precomps`** | macOS / Win | Свернуть все открытые прекомпозы в активной композиции |
-| **`Layer → PrecompUnfold: Native Timeline Visuals`** | macOS | Включить / выключить нативную отрисовку иконок, отступов и рамок в таймлайне |
+| **`Layer → PrecompUnfold: Native Timeline Visuals`** | macOS | Включить / выключить нативную отрисовку иконок, отступов, рамок, drag-drop и hover-превью |
 
 ---
 
@@ -239,9 +248,9 @@ PrecompUnfold/
 
 **PrecompUnfold** is a native **AEGP plugin** for **Adobe After Effects** (**macOS Apple Silicon `arm64`** & **Windows `x64`**) that turns standard precomps into collapsible inline folders directly inside AE's native Timeline panel — without introducing custom folder layers or external dockable panels.
 
-- **Lossless Inline Unfold & Fold (macOS & Windows):** Preserves layer order, `startTime` + keyframes, transform hierarchy via `setParentWithJump`, internal parenting, Track Mattes, expressions, locked flags, and user comments inside a single native Undo step (`Cmd + Z` / `Ctrl + Z`).
+- **Lossless Inline Unfold, Fold & Group-into-Open-Folder (macOS & Windows):** Unfold/fold precomps (`Opt+E` / `Alt+E`) or pre-compose selected layers straight into an already-open folder (`Opt+G` / `Alt+G`) while preserving layer order, `startTime` + keyframes, transform hierarchy via `setParentWithJump`, internal parenting, Track Mattes, expressions, locked flags, and user comments inside a single native Undo step.
 - **Live Open-Folder Transforms:** Keeps the precomp header layer enabled (`enabled = true`) with live viewport bounding box & handles while open, suppressing double rendering via a temporary `[PU] Group Proxy` (`Shift Channels` RGBA `Full Off`) effect that is cleanly removed on Fold.
-- **Native Timeline UI (macOS `arm64`, AE 2025):** Crisp open/closed vector folder icons, true horizontal pixel indentation (`+14 px` per nesting level) without altering layer names, and 1-physical-pixel Retina label-colored outlines & soft washes via anchor-verified `CTLLayer` / `CTLOutlinePano` vtable hooks.
+- **Native Timeline UI, Drag & Drop, and Hover Preview (macOS `arm64`, AE 2025):** Crisp open/closed vector folder icons, true horizontal pixel indentation (`+14 px` per nesting level), 1-physical-pixel Retina label-colored outlines, drag-and-drop layers directly onto closed precomp folders (with glowing spring-open target feedback and automatic coordinate/time compensation), and `Option + Hover` live frame preview popovers rendered natively via `AEGP_RenderSuite5`.
 - **Standalone Windows `x64` `.aex`:** Self-contained PE32+ x64 plugin with embedded ExtendScript engine, native `Layer` menu commands, and layout-independent `Alt + E` / `Alt + Shift + E` hotkeys (no external DLLs required).
 - **Downloads:** [Latest Release (macOS arm64 & Windows x64)](https://github.com/spotik732/PrecompUnfold/releases/latest)
 

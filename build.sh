@@ -24,6 +24,7 @@ clang++ -std=c++17 -O2 -arch arm64 -bundle \
   -I"$SDK/Util" \
   -I"$SDK/Resources" \
   -framework Cocoa \
+  -framework QuartzCore \
   "$SRC_DIR/PrecompUnfold.mm" \
   "$SDK/Util/AEGP_SuiteHandler.cpp" \
   "$SDK/Util/MissingSuiteError.cpp" \

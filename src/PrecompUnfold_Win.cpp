@@ -44,7 +44,8 @@ static_assert(sizeof(A_Color) == 32, "A_Color must be 32 bytes on Windows x64");
 enum class PendingOp : int {
     None = 0,
     ToggleSelected = 1,
-    FoldAll = 2
+    FoldAll = 2,
+    GroupSelectedOpen = 3
 };
 
 static HMODULE S_hModule = nullptr;
@@ -53,6 +54,7 @@ static AEGP_PluginID S_my_id = 0;
 
 static AEGP_Command S_cmdToggle = 0;
 static AEGP_Command S_cmdFoldAll = 0;
+static AEGP_Command S_cmdGroupOpen = 0;
 
 static DWORD S_uiThreadId = 0;
 static HHOOK S_keyboardHook = nullptr;
@@ -199,6 +201,8 @@ static void ProcessPendingAction() {
         res = RunExtendScript("__PU_toggleSelected();");
     } else if (op == PendingOp::FoldAll) {
         res = RunExtendScript("__PU_foldAll();");
+    } else if (op == PendingOp::GroupSelectedOpen) {
+        res = RunExtendScript("__PU_groupSelectedOpen();");
     }
     LogMsg("[Action] op=%d -> %s", raw, res.c_str());
 }
@@ -243,15 +247,18 @@ static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
         const bool isRepeat  = (lParam & (static_cast<LPARAM>(1) << 30)) != 0;
         const bool isAltDown = (lParam & (static_cast<LPARAM>(1) << 29)) != 0;
 
-        // Physical/virtual key 'E' (0x45) works across EN, RU, and other layouts
-        if (!isKeyUp && !isRepeat && isAltDown && wParam == 'E') {
+        // Physical/virtual keys 'E' (0x45) and 'G' (0x47) work across EN, RU, and other layouts
+        if (!isKeyUp && !isRepeat && isAltDown && (wParam == 'E' || wParam == 'G')) {
             const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0; // Exclude AltGr (Ctrl+Alt)
             const bool winDown  = ((GetKeyState(VK_LWIN) & 0x8000) != 0) ||
                                   ((GetKeyState(VK_RWIN) & 0x8000) != 0);
             const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
             if (!ctrlDown && !winDown && !IsUserTypingInTextControl()) {
-                // Cancel native menu-bar mnemonic activation for Alt+E
+                if (wParam == 'G' && shiftDown) {
+                    return CallNextHookEx(S_keyboardHook, code, wParam, lParam);
+                }
+                // Cancel native menu-bar mnemonic activation for Alt+E / Alt+G
                 HWND focus = GetFocus();
                 if (focus) {
                     HWND root = GetAncestor(focus, GA_ROOT);
@@ -259,8 +266,12 @@ static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
                         PostMessageW(root, WM_CANCELMODE, 0, 0);
                     }
                 }
-                ScheduleAction(shiftDown ? PendingOp::FoldAll : PendingOp::ToggleSelected);
-                return 1; // Swallow so AE's Edit menu does not open
+                if (wParam == 'G') {
+                    ScheduleAction(PendingOp::GroupSelectedOpen);
+                } else {
+                    ScheduleAction(shiftDown ? PendingOp::FoldAll : PendingOp::ToggleSelected);
+                }
+                return 1;
             }
         }
     }
@@ -392,6 +403,11 @@ static A_Err CommandHook(
         if (handledPB) *handledPB = TRUE;
         return A_Err_NONE;
     }
+    if (command == S_cmdGroupOpen) {
+        ScheduleAction(PendingOp::GroupSelectedOpen);
+        if (handledPB) *handledPB = TRUE;
+        return A_Err_NONE;
+    }
     if (command == 16 || command == 2371) {
         S_pendingUndoFlag = true;
     }
@@ -412,6 +428,7 @@ static A_Err UpdateMenuHook(
         AEGP_SuiteHandler suites(sP);
         suites.CommandSuite1()->AEGP_EnableCommand(S_cmdToggle);
         suites.CommandSuite1()->AEGP_EnableCommand(S_cmdFoldAll);
+        suites.CommandSuite1()->AEGP_EnableCommand(S_cmdGroupOpen);
     } catch (...) {}
     return A_Err_NONE;
 }
@@ -468,11 +485,17 @@ extern "C" DllExport A_Err EntryPointFunc(
 
         ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdToggle));
         ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdFoldAll));
+        ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdGroupOpen));
 
         if (!err) {
             suites.CommandSuite1()->AEGP_InsertMenuCommand(
                 S_cmdToggle,
                 "PrecompUnfold: Toggle Precomp Inline (Alt+E)",
+                AEGP_Menu_LAYER,
+                AEGP_MENU_INSERT_AT_BOTTOM);
+            suites.CommandSuite1()->AEGP_InsertMenuCommand(
+                S_cmdGroupOpen,
+                "PrecompUnfold: Group Selected into Open Folder (Alt+G)",
                 AEGP_Menu_LAYER,
                 AEGP_MENU_INSERT_AT_BOTTOM);
             suites.CommandSuite1()->AEGP_InsertMenuCommand(

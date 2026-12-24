@@ -5,6 +5,7 @@
 // folder icons, tinted washes, and continuous label-colored group outlines.
 
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -88,11 +89,15 @@ using Fn_TLLayer_GetLocalMouse = M_Point (*)(void* self);
 using Fn_TLLayer_GetLabel = int8_t (*)(void* self);
 using Fn_TLLayer_GetODataPtr = void* (*)(void* self);
 using Fn_TLLayer_SumCellHeight = int32_t (*)(void* self);
+using Fn_TLLayer_DragReorderHitTest = void* (*)(void* self, int16_t adjY, void* topicArray, int16_t* outBarY, int16_t* outSide);
+using Fn_TLLayer_DragReorder = void (*)(void* self, M_Point startPt);
+using Fn_TLLayer_ReorderSelection = void (*)(void* self, int32_t newIdx);
 
 using Fn_OutlinePano_Dispose  = void (*)(void* self);
 using Fn_OutlinePano_Draw     = void (*)(void* self, void* drawbot, M_Rect* dirtyRect);
 using Fn_OutlinePano_DrawDone = void (*)(void* self, void* drawbot);
 using Fn_OutlinePano_InvalPano= void (*)(void* self, uint8_t flag);
+using Fn_OutlinePano_SetRolloverTopic = void (*)(void* self, void* topicPane, int16_t subpane, int32_t btnClass);
 
 // ============================================================================
 // Resolved Symbols & Vtable Backup
@@ -109,6 +114,9 @@ static Fn_MouseEvent_GetClickCount S_getClickCount = nullptr;
 static Fn_MouseEvent_IsContextClick S_isContextClick = nullptr;
 
 // Vtable slot indices in _ZTV8CTLLayer and _ZTV14CTLOutlinePano (AE 25.1 arm64)
+static constexpr size_t kSlot_TLLayer_DragReorderHitTest = 78;
+static constexpr size_t kSlot_TLLayer_DragReorder        = 81;
+static constexpr size_t kSlot_TLLayer_ReorderSelection   = 83;
 static constexpr size_t kSlot_TLLayer_IsSelected         = 104;
 static constexpr size_t kSlot_TLLayer_GetLocalMouse      = 124;
 static constexpr size_t kSlot_TLLayer_Draw               = 131;
@@ -126,13 +134,18 @@ static constexpr size_t kSlot_Pano_Dispose               = 3;
 static constexpr size_t kSlot_Pano_Draw                  = 122;
 static constexpr size_t kSlot_Pano_DrawDone              = 174;
 static constexpr size_t kSlot_Pano_InvalPano             = 239;
+static constexpr size_t kSlot_Pano_SetRolloverTopic      = 245;
 
 static void** S_vtbl_TLLayer = nullptr;
 static void** S_vtbl_Pano    = nullptr;
+static void*  S_tlLayerVptr  = nullptr;
 static bool   S_hooksInstalled = false;
 static void*  S_lastPano     = nullptr;
 static bool   S_loggedFirstDraw = false;
 
+static Fn_TLLayer_DragReorderHitTest S_orig_TLLayer_DragReorderHitTest = nullptr;
+static Fn_TLLayer_DragReorder        S_orig_TLLayer_DragReorder = nullptr;
+static Fn_TLLayer_ReorderSelection   S_orig_TLLayer_ReorderSelection = nullptr;
 static Fn_TLLayer_Draw               S_orig_TLLayer_Draw = nullptr;
 static Fn_TLLayer_DrawName           S_orig_TLLayer_DrawName = nullptr;
 static Fn_TLLayer_GetRenameInfo      S_orig_TLLayer_GetRenameInfo = nullptr;
@@ -141,9 +154,10 @@ static Fn_TLLayer_DrawNameAndIcon    S_orig_TLLayer_DrawNameAndIcon = nullptr;
 static Fn_TLLayer_DoClickNameAndIcon S_orig_TLLayer_DoClickNameAndIcon = nullptr;
 static Fn_TLLayer_DoubleClick        S_orig_TLLayer_DoubleClick = nullptr;
 
-static Fn_OutlinePano_Dispose        S_orig_Pano_Dispose = nullptr;
-static Fn_OutlinePano_Draw           S_orig_Pano_Draw = nullptr;
-static Fn_OutlinePano_DrawDone       S_orig_Pano_DrawDone = nullptr;
+static Fn_OutlinePano_Dispose          S_orig_Pano_Dispose = nullptr;
+static Fn_OutlinePano_Draw             S_orig_Pano_Draw = nullptr;
+static Fn_OutlinePano_DrawDone         S_orig_Pano_DrawDone = nullptr;
+static Fn_OutlinePano_SetRolloverTopic S_orig_Pano_SetRolloverTopic = nullptr;
 
 // ============================================================================
 // Plugin Global State & Cached Hierarchy Data
@@ -155,18 +169,22 @@ static std::string   S_coreScriptPath;
 static bool          S_coreScriptLoaded = false;
 static bool          S_visualsEnabled = true;
 
-static AEGP_Command  S_cmdToggle   = 0L;
-static AEGP_Command  S_cmdFoldAll  = 0L;
-static AEGP_Command  S_cmdVisuals  = 0L;
+static AEGP_Command  S_cmdToggle    = 0L;
+static AEGP_Command  S_cmdGroupOpen = 0L;
+static AEGP_Command  S_cmdFoldAll   = 0L;
+static AEGP_Command  S_cmdVisuals   = 0L;
 
 static id            S_keyEventMonitor = nil;
+static id            S_hoverEventMonitor = nil;
 
 // Pending async action executed cleanly on AE main thread / IdleHook
 enum class PendingOp {
     None = 0,
     ToggleByLayerID,
     ToggleSelected,
-    FoldAll
+    FoldAll,
+    GroupSelectedOpen,
+    DropSelectedIntoPrecomp
 };
 
 struct PendingAction {
@@ -227,6 +245,62 @@ struct FrameGroupBox {
 static std::vector<FrameGroupBox> S_frameBoxes;
 static bool S_inPanoDraw = false;
 static thread_local int t_inIndentDraw = 0;
+
+// Visible row geometry snapshot populated during CTLOutlinePano::Draw
+// Used by Drag-Drop onto closed folders and Option+Hover live frame preview
+struct VisibleRowInfo {
+    void*   tlLayer = nullptr;
+    void*   beeLayer = nullptr;
+    int32_t compId = 0;
+    int32_t layerId = 0;
+    int8_t  labelIdx = 0;
+    bool    isPrecomp = false;
+    bool    isExpandedHeader = false;
+    bool    isSelected = false;
+    bool    hasIconRect = false;
+    M_Rect  fullRow{};
+    M_Rect  iconRect{};
+    int16_t boxLeft = 0;
+    int16_t boxRight = 0;
+};
+
+static std::vector<VisibleRowInfo> S_visibleRows;
+
+// Drag-and-drop onto closed precomp state
+static bool    S_inLayerDrag = false;
+static bool    S_dropHandledInReorder = false;
+static int32_t S_dropTargetCompId = 0;
+static int32_t S_dropTargetLayerId = 0;
+static int8_t  S_dropTargetLabel = 15;
+static M_Rect  S_dropTargetRow{};
+static int16_t S_dropTargetBoxLeft = 0;
+static int16_t S_dropTargetBoxRight = 0;
+
+// Option+Hover live frame preview state & LRU thumbnail cache
+static void*    S_hoverTopic = nullptr;
+static int32_t  S_previewTargetCompId = 0;
+static int32_t  S_previewTargetLayerId = 0;
+static int8_t   S_previewTargetLabel = 15;
+static bool     S_previewRenderQueued = false;
+static NSPanel*     S_previewPanel = nil;
+static NSImageView* S_previewImageView = nil;
+static NSTextField* S_previewTitleLabel = nil;
+static NSTextField* S_previewMetaLabel = nil;
+static NSView*      S_previewRootView = nil;
+
+struct ThumbCacheEntry {
+    int32_t   srcItemId = 0;
+    int32_t   frameNum = 0;
+    uint32_t  tsTag = 0;
+    NSImage*  image = nil;
+    NSString* title = nil;
+    NSString* meta = nil;
+};
+static std::vector<ThumbCacheEntry> S_thumbCache;
+
+static void HideHoverPreview();
+static void UpdateHoverPreviewFromCurrentMouse();
+static void InvalidateLastPano();
 
 // ============================================================================
 // Diagnostics Logger
@@ -581,12 +655,436 @@ static void RefreshCompCacheIfNeeded(bool force) {
 
     S_groups = std::move(newGroups);
     S_layerMap = std::move(newMap);
+    S_hoverTopic = nullptr;
     S_loggedFirstDraw = false;
     LogMsg("[Cache] comp=%d layers=%zu groups=%zu", S_cachedCompId, S_layerMap.size(), S_groups.size());
 
+    InvalidateLastPano();
+}
+
+static void InvalidateLastPano() {
     if (S_lastPano && S_vtbl_Pano) {
         auto fnInval = reinterpret_cast<Fn_OutlinePano_InvalPano>(S_vtbl_Pano[kSlot_Pano_InvalPano]);
         if (fnInval) fnInval(S_lastPano, 1);
+    }
+}
+
+// ============================================================================
+// Native Option+Hover Live Frame Preview (AEGP RenderSuite5 + Floating NSPanel)
+// ============================================================================
+
+static void ClearThumbCache() {
+    for (auto& e : S_thumbCache) {
+        if (e.image) { [e.image release]; e.image = nil; }
+        if (e.title) { [e.title release]; e.title = nil; }
+        if (e.meta)  { [e.meta release];  e.meta = nil; }
+    }
+    S_thumbCache.clear();
+}
+
+static void EnsurePreviewPanelCreated() {
+    if (S_previewPanel != nil) return;
+    NSRect frame = NSMakeRect(0, 0, 320, 224);
+    S_previewPanel = [[NSPanel alloc] initWithContentRect:frame
+                                                styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    [S_previewPanel setLevel:NSPopUpMenuWindowLevel];
+    [S_previewPanel setOpaque:NO];
+    [S_previewPanel setBackgroundColor:[NSColor clearColor]];
+    [S_previewPanel setHasShadow:YES];
+    [S_previewPanel setIgnoresMouseEvents:YES];
+    [S_previewPanel setHidesOnDeactivate:YES];
+    [S_previewPanel setReleasedWhenClosed:NO];
+
+    S_previewRootView = [[NSView alloc] initWithFrame:frame];
+    [S_previewRootView setWantsLayer:YES];
+    S_previewRootView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.114 green:0.114 blue:0.122 alpha:0.96].CGColor;
+    S_previewRootView.layer.cornerRadius = 8.0;
+    S_previewRootView.layer.masksToBounds = YES;
+    S_previewRootView.layer.borderWidth = 1.0;
+    S_previewRootView.layer.borderColor = [NSColor colorWithSRGBRed:0.42 green:0.42 blue:0.46 alpha:0.85].CGColor;
+
+    S_previewImageView = [[NSImageView alloc] initWithFrame:NSMakeRect(6, 36, 308, 182)];
+    [S_previewImageView setImageScaling:NSImageScaleProportionallyUpOrDown];
+    [S_previewImageView setWantsLayer:YES];
+    S_previewImageView.layer.cornerRadius = 4.0;
+    S_previewImageView.layer.masksToBounds = YES;
+    [S_previewRootView addSubview:S_previewImageView];
+
+    S_previewTitleLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 18, 300, 15)];
+    [S_previewTitleLabel setBezeled:NO];
+    [S_previewTitleLabel setDrawsBackground:NO];
+    [S_previewTitleLabel setEditable:NO];
+    [S_previewTitleLabel setSelectable:NO];
+    [S_previewTitleLabel setFont:[NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold]];
+    [S_previewTitleLabel setTextColor:[NSColor colorWithSRGBRed:0.94 green:0.94 blue:0.96 alpha:1.0]];
+    [[S_previewTitleLabel cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+    [S_previewRootView addSubview:S_previewTitleLabel];
+
+    S_previewMetaLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 5, 300, 13)];
+    [S_previewMetaLabel setBezeled:NO];
+    [S_previewMetaLabel setDrawsBackground:NO];
+    [S_previewMetaLabel setEditable:NO];
+    [S_previewMetaLabel setSelectable:NO];
+    [S_previewMetaLabel setFont:[NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular]];
+    [S_previewMetaLabel setTextColor:[NSColor colorWithSRGBRed:0.65 green:0.66 blue:0.70 alpha:1.0]];
+    [[S_previewMetaLabel cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+    [S_previewRootView addSubview:S_previewMetaLabel];
+
+    [S_previewPanel setContentView:S_previewRootView];
+}
+
+static void PositionPreviewPanelNearMouse(CGFloat panelW, CGFloat panelH) {
+    if (!S_previewPanel) return;
+    NSPoint mouse = [NSEvent mouseLocation];
+
+    // Pick screen containing mouse cursor
+    NSRect vis = [[NSScreen mainScreen] visibleFrame];
+    for (NSScreen* sc in [NSScreen screens]) {
+        if (NSPointInRect(mouse, [sc frame])) {
+            vis = [sc visibleFrame];
+            break;
+        }
+    }
+
+    CGFloat x = mouse.x + 20.0;
+    CGFloat y = mouse.y - panelH * 0.5;
+    if (x + panelW > NSMaxX(vis) - 8.0) {
+        x = mouse.x - panelW - 18.0;
+    }
+    if (x < NSMinX(vis) + 8.0) x = NSMinX(vis) + 8.0;
+    if (y + panelH > NSMaxY(vis) - 8.0) y = NSMaxY(vis) - panelH - 8.0;
+    if (y < NSMinY(vis) + 8.0) y = NSMinY(vis) + 8.0;
+
+    [S_previewPanel setFrame:NSMakeRect(std::round(x), std::round(y), panelW, panelH) display:YES];
+}
+
+static void HideHoverPreview() {
+    S_previewTargetCompId = 0;
+    S_previewTargetLayerId = 0;
+    if (S_previewPanel && [S_previewPanel isVisible]) {
+        [S_previewPanel orderOut:nil];
+    }
+}
+
+static bool RenderPrecompThumbnail(
+    int32_t compId,
+    int32_t layerId,
+    NSImage** outImage,
+    NSString** outTitle,
+    NSString** outMeta)
+{
+    if (!sP || !outImage || !outTitle || !outMeta) return false;
+    try {
+        AEGP_SuiteHandler suites(sP);
+
+        AEGP_ItemH activeItem = nullptr;
+        if (suites.ItemSuite9()->AEGP_GetActiveItem(&activeItem) != A_Err_NONE || !activeItem) return false;
+        A_long curCompId = 0;
+        suites.ItemSuite9()->AEGP_GetItemID(activeItem, &curCompId);
+        if ((int32_t)curCompId != compId) return false;
+
+        AEGP_CompH activeCompH = nullptr;
+        if (suites.CompSuite11()->AEGP_GetCompFromItem(activeItem, &activeCompH) != A_Err_NONE || !activeCompH) return false;
+
+        A_long numLayers = 0;
+        if (suites.LayerSuite9()->AEGP_GetCompNumLayers(activeCompH, &numLayers) != A_Err_NONE) return false;
+
+        AEGP_LayerH targetLyrH = nullptr;
+        for (A_long i = 0; i < numLayers; ++i) {
+            AEGP_LayerH lh = nullptr;
+            if (suites.LayerSuite9()->AEGP_GetCompLayerByIndex(activeCompH, i, &lh) != A_Err_NONE || !lh) continue;
+            AEGP_LayerIDVal lid = 0;
+            suites.LayerSuite9()->AEGP_GetLayerID(lh, &lid);
+            if ((int32_t)lid == layerId) {
+                targetLyrH = lh;
+                break;
+            }
+        }
+        if (!targetLyrH) return false;
+
+        AEGP_ItemH srcItemH = nullptr;
+        if (suites.LayerSuite9()->AEGP_GetLayerSourceItem(targetLyrH, &srcItemH) != A_Err_NONE || !srcItemH) return false;
+        AEGP_ItemType st = AEGP_ItemType_NONE;
+        if (suites.ItemSuite9()->AEGP_GetItemType(srcItemH, &st) != A_Err_NONE || st != AEGP_ItemType_COMP) return false;
+
+        A_long srcItemId = 0;
+        suites.ItemSuite9()->AEGP_GetItemID(srcItemH, &srcItemId);
+
+        AEGP_CompH srcCompH = nullptr;
+        if (suites.CompSuite11()->AEGP_GetCompFromItem(srcItemH, &srcCompH) != A_Err_NONE || !srcCompH) return false;
+
+        A_long compW = 0, compH = 0;
+        suites.ItemSuite9()->AEGP_GetItemDimensions(srcItemH, &compW, &compH);
+        if (compW <= 0 || compH <= 0) return false;
+
+        A_long subLayerCount = 0;
+        suites.LayerSuite9()->AEGP_GetCompNumLayers(srcCompH, &subLayerCount);
+
+        A_Time dur{0, 1};
+        suites.ItemSuite9()->AEGP_GetItemDuration(srcItemH, &dur);
+        A_Time frameDur{1, 30};
+        suites.CompSuite11()->AEGP_GetCompFrameDuration(srcCompH, &frameDur);
+
+        A_Time localTime{0, 1};
+        if (suites.LayerSuite9()->AEGP_GetLayerCurrentTime(targetLyrH, AEGP_LTimeMode_LayerTime, &localTime) != A_Err_NONE) {
+            suites.ItemSuite9()->AEGP_GetItemCurrentTime(srcItemH, &localTime);
+        }
+
+        double fdSec = (frameDur.scale > 0 && frameDur.value > 0) ? ((double)frameDur.value / (double)frameDur.scale) : (1.0 / 30.0);
+        double durSec = (dur.scale > 0) ? ((double)dur.value / (double)dur.scale) : 0.0;
+        double tSec = (localTime.scale > 0) ? ((double)localTime.value / (double)localTime.scale) : 0.0;
+        double maxSec = std::max(0.0, durSec - fdSec);
+        if (tSec < 0.0) tSec = 0.0;
+        if (tSec > maxSec) tSec = maxSec;
+
+        int32_t frameNum = (int32_t)std::llround(tSec / fdSec);
+        if (frameNum < 0) frameNum = 0;
+
+        AEGP_TimeStamp ts{};
+        suites.RenderSuite5()->AEGP_GetCurrentTimestamp(&ts);
+        uint32_t tsTag = 0;
+        std::memcpy(&tsTag, ts.a, 4);
+
+        // Check LRU cache first (0ms hit!)
+        for (size_t ci = 0; ci < S_thumbCache.size(); ++ci) {
+            const auto& ce = S_thumbCache[ci];
+            if (ce.srcItemId == (int32_t)srcItemId && ce.frameNum == frameNum && ce.tsTag == tsTag && ce.image) {
+                *outImage = [[ce.image retain] autorelease];
+                *outTitle = [[ce.title retain] autorelease];
+                *outMeta  = [[ce.meta retain] autorelease];
+                return true;
+            }
+        }
+
+        // Resolve UTF-16 comp name
+        NSString* titleStr = @"Precomp";
+        AEGP_MemHandle nameH = nullptr;
+        if (suites.ItemSuite9()->AEGP_GetItemName(S_my_id, srcItemH, &nameH) == A_Err_NONE && nameH) {
+            A_UTF16Char* u16 = nullptr;
+            if (suites.MemorySuite1()->AEGP_LockMemHandle(nameH, (void**)&u16) == A_Err_NONE && u16) {
+                size_t len = 0;
+                while (u16[len] != 0 && len < 256) len++;
+                titleStr = [NSString stringWithCharacters:u16 length:len];
+                suites.MemorySuite1()->AEGP_UnlockMemHandle(nameH);
+            }
+            suites.MemorySuite1()->AEGP_FreeMemHandle(nameH);
+        }
+
+        int mins = (int)(tSec / 60.0);
+        double secs = tSec - mins * 60.0;
+        NSString* metaStr = [NSString stringWithFormat:@"%dx%d  ·  %d %@  ·  %02d:%05.2f",
+                             (int)compW, (int)compH, (int)subLayerCount,
+                             (subLayerCount == 1 ? @"layer" : @"layers"),
+                             mins, secs];
+
+        // Compute fast downsampled render factor (~320px wide)
+        A_short dsf = (A_short)std::lround((double)compW / 320.0);
+        if (dsf < 1) dsf = 1;
+        if (dsf > 16) dsf = 16;
+
+        A_Time renderTime;
+        renderTime.scale = (frameDur.scale > 0) ? frameDur.scale : 10000;
+        renderTime.value = (A_long)std::llround(tSec * (double)renderTime.scale);
+
+        AEGP_RenderOptionsH optsH = nullptr;
+        if (suites.RenderOptionsSuite3()->AEGP_NewFromItem(S_my_id, srcItemH, &optsH) != A_Err_NONE || !optsH) {
+            return false;
+        }
+        suites.RenderOptionsSuite3()->AEGP_SetTime(optsH, renderTime);
+        suites.RenderOptionsSuite3()->AEGP_SetWorldType(optsH, AEGP_WorldType_8);
+        suites.RenderOptionsSuite3()->AEGP_SetDownsampleFactor(optsH, dsf, dsf);
+
+        AEGP_FrameReceiptH receiptH = nullptr;
+        A_Err rErr = suites.RenderSuite5()->AEGP_RenderAndCheckoutFrame(optsH, nullptr, nullptr, &receiptH);
+        suites.RenderOptionsSuite3()->AEGP_Dispose(optsH);
+        if (rErr != A_Err_NONE || !receiptH) {
+            return false;
+        }
+
+        NSImage* renderedImg = nil;
+        AEGP_WorldH worldH = nullptr;
+        if (suites.RenderSuite5()->AEGP_GetReceiptWorld(receiptH, &worldH) == A_Err_NONE && worldH) {
+            A_long w = 0, h = 0;
+            A_u_long rowBytes = 0;
+            PF_Pixel8* base = nullptr;
+            if (suites.WorldSuite3()->AEGP_GetSize(worldH, &w, &h) == A_Err_NONE &&
+                suites.WorldSuite3()->AEGP_GetRowBytes(worldH, &rowBytes) == A_Err_NONE &&
+                suites.WorldSuite3()->AEGP_GetBaseAddr8(worldH, &base) == A_Err_NONE &&
+                w > 0 && h > 0 && base)
+            {
+                std::vector<uint8_t> rgba((size_t)w * (size_t)h * 4);
+                for (A_long y = 0; y < h; ++y) {
+                    const PF_Pixel8* srcRow = reinterpret_cast<const PF_Pixel8*>(
+                        reinterpret_cast<const uint8_t*>(base) + (size_t)y * (size_t)rowBytes);
+                    uint8_t* dstRow = &rgba[(size_t)y * (size_t)w * 4];
+                    for (A_long x = 0; x < w; ++x) {
+                        const PF_Pixel8 px = srcRow[x];
+                        // Subtle dark checkerboard behind transparent pixels
+                        uint8_t bg = (((x >> 3) ^ (y >> 3)) & 1) ? 38 : 26;
+                        int invA = 255 - (int)px.alpha;
+                        int r = (int)px.red   + (bg * invA + 127) / 255;
+                        int g = (int)px.green + (bg * invA + 127) / 255;
+                        int b = (int)px.blue  + (bg * invA + 127) / 255;
+                        dstRow[x * 4 + 0] = (uint8_t)(r > 255 ? 255 : r);
+                        dstRow[x * 4 + 1] = (uint8_t)(g > 255 ? 255 : g);
+                        dstRow[x * 4 + 2] = (uint8_t)(b > 255 ? 255 : b);
+                        dstRow[x * 4 + 3] = 255;
+                    }
+                }
+
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
+                CGImageRef cgImg = CGImageCreate(
+                    (size_t)w, (size_t)h, 8, 32, (size_t)w * 4, cs,
+                    kCGBitmapByteOrderDefault | kCGImageAlphaNoneSkipLast,
+                    prov, nullptr, true, kCGRenderingIntentDefault);
+                if (cgImg) {
+                    renderedImg = [[[NSImage alloc] initWithCGImage:cgImg size:NSMakeSize((CGFloat)w, (CGFloat)h)] autorelease];
+                    CGImageRelease(cgImg);
+                }
+                CGDataProviderRelease(prov);
+                CGColorSpaceRelease(cs);
+            }
+        }
+        suites.RenderSuite5()->AEGP_CheckinFrame(receiptH);
+
+        if (!renderedImg) return false;
+
+        // Store in LRU cache (max 24 frames)
+        if (S_thumbCache.size() >= 24) {
+            if (S_thumbCache.front().image) [S_thumbCache.front().image release];
+            if (S_thumbCache.front().title) [S_thumbCache.front().title release];
+            if (S_thumbCache.front().meta)  [S_thumbCache.front().meta release];
+            S_thumbCache.erase(S_thumbCache.begin());
+        }
+        ThumbCacheEntry entry;
+        entry.srcItemId = (int32_t)srcItemId;
+        entry.frameNum = frameNum;
+        entry.tsTag = tsTag;
+        entry.image = [renderedImg retain];
+        entry.title = [titleStr retain];
+        entry.meta  = [metaStr retain];
+        S_thumbCache.push_back(entry);
+
+        *outImage = renderedImg;
+        *outTitle = titleStr;
+        *outMeta  = metaStr;
+        return true;
+    } catch (...) {
+        LogMsg("[Preview] Caught exception rendering thumbnail");
+        return false;
+    }
+}
+
+static void ExecuteQueuedHoverPreview() {
+    S_previewRenderQueued = false;
+    if (S_previewTargetCompId == 0 || S_previewTargetLayerId == 0 || S_inLayerDrag) {
+        HideHoverPreview();
+        return;
+    }
+    NSEventModifierFlags mods = [NSEvent modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+    bool optOnly = ((mods & NSEventModifierFlagOption) != 0) &&
+                   ((mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) == 0);
+    if (!optOnly) {
+        HideHoverPreview();
+        return;
+    }
+
+    NSImage* img = nil;
+    NSString* title = nil;
+    NSString* meta = nil;
+    if (!RenderPrecompThumbnail(S_previewTargetCompId, S_previewTargetLayerId, &img, &title, &meta) || !img) {
+        HideHoverPreview();
+        return;
+    }
+
+    EnsurePreviewPanelCreated();
+
+    // Size popover cleanly to comp aspect ratio (width ~308pt, max height 210pt)
+    NSSize imgSz = [img size];
+    CGFloat aspect = (imgSz.height > 1.0) ? (imgSz.width / imgSz.height) : (16.0 / 9.0);
+    CGFloat viewW = 308.0;
+    CGFloat viewH = std::round(viewW / std::max<CGFloat>(0.5, aspect));
+    if (viewH > 210.0) {
+        viewH = 210.0;
+        viewW = std::round(viewH * aspect);
+        if (viewW < 180.0) viewW = 180.0;
+    }
+    if (viewH < 90.0) viewH = 90.0;
+
+    CGFloat panelW = viewW + 12.0;
+    CGFloat panelH = viewH + 46.0;
+
+    [S_previewRootView setFrame:NSMakeRect(0, 0, panelW, panelH)];
+    [S_previewImageView setFrame:NSMakeRect(6, 40, viewW, viewH)];
+    [S_previewTitleLabel setFrame:NSMakeRect(10, 21, panelW - 20, 15)];
+    [S_previewMetaLabel setFrame:NSMakeRect(10, 6, panelW - 20, 13)];
+
+    ColorRGBA lbl = GetAELabelColor(S_previewTargetLabel, 0.85f);
+    S_previewRootView.layer.borderColor = [NSColor colorWithSRGBRed:lbl.r green:lbl.g blue:lbl.b alpha:0.85].CGColor;
+
+    [S_previewImageView setImage:img];
+    [S_previewTitleLabel setStringValue:title];
+    [S_previewMetaLabel setStringValue:meta];
+
+    PositionPreviewPanelNearMouse(panelW, panelH);
+    [S_previewPanel orderFrontRegardless];
+}
+
+static void UpdateHoverPreviewFromCurrentMouse() {
+    if (!S_visualsEnabled || S_inLayerDrag || !S_hoverTopic || S_visibleRows.empty()) {
+        HideHoverPreview();
+        return;
+    }
+    NSEventModifierFlags mods = [NSEvent modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+    bool optOnly = ((mods & NSEventModifierFlagOption) != 0) &&
+                   ((mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) == 0);
+    if (!optOnly) {
+        HideHoverPreview();
+        return;
+    }
+
+    // Verify S_hoverTopic is a visible CLOSED precomp row from the latest frame
+    const VisibleRowInfo* hitRow = nullptr;
+    for (const auto& r : S_visibleRows) {
+        if (r.tlLayer == S_hoverTopic && r.isPrecomp && !r.isExpandedHeader && r.hasIconRect) {
+            hitRow = &r;
+            break;
+        }
+    }
+    if (!hitRow) {
+        HideHoverPreview();
+        return;
+    }
+
+    M_Point pt = CallTLLayerGetLocalMouse(S_hoverTopic);
+    bool overIcon = (pt.h >= hitRow->iconRect.left - 4 &&
+                     pt.h <= hitRow->iconRect.right + 12 &&
+                     pt.v >= hitRow->fullRow.top &&
+                     pt.v <= hitRow->fullRow.bottom);
+    if (!overIcon) {
+        HideHoverPreview();
+        return;
+    }
+
+    bool targetChanged = (S_previewTargetCompId != hitRow->compId || S_previewTargetLayerId != hitRow->layerId);
+    S_previewTargetCompId = hitRow->compId;
+    S_previewTargetLayerId = hitRow->layerId;
+    S_previewTargetLabel = hitRow->labelIdx;
+
+    if (!targetChanged && S_previewPanel && [S_previewPanel isVisible]) {
+        NSRect fr = [S_previewPanel frame];
+        PositionPreviewPanelNearMouse(fr.size.width, fr.size.height);
+        return;
+    }
+
+    if (!S_previewRenderQueued) {
+        S_previewRenderQueued = true;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ExecuteQueuedHoverPreview();
+        });
     }
 }
 
@@ -599,6 +1097,7 @@ static void ProcessPendingAction() {
     PendingAction act = S_pending;
     S_pending = PendingAction{};
 
+    HideHoverPreview();
     EnsureCoreScriptLoaded();
 
     std::string res;
@@ -612,6 +1111,13 @@ static void ProcessPendingAction() {
         res = RunExtendScript("__PU_toggleSelected();");
     } else if (act.op == PendingOp::FoldAll) {
         res = RunExtendScript("__PU_foldAll();");
+    } else if (act.op == PendingOp::GroupSelectedOpen) {
+        res = RunExtendScript("__PU_groupSelectedOpen();");
+    } else if (act.op == PendingOp::DropSelectedIntoPrecomp) {
+        std::string cmd = "__PU_dropSelectedIntoPrecomp(" +
+                          std::to_string(act.compId) + ", " +
+                          std::to_string(act.layerId) + ");";
+        res = RunExtendScript(cmd);
     }
 
     LogMsg("[Action] op=%d comp=%d layer=%d -> %s", (int)act.op, act.compId, act.layerId, res.c_str());
@@ -773,15 +1279,32 @@ static void Hook_TLLayer_DrawNameAndIcon(void* self, void* drawbot) {
 
     int8_t lbl = CallTLLayerGetLabel(self);
     bool isSel = CallTLLayerIsSelected(self);
-    static int s_iconLogCount = 0;
-    if (s_iconLogCount < 4) {
-        s_iconLogCount++;
-        LogMsg("[IconDraw] lyr=%d exp=%d ind=%d lbl=%d col=(L=%d,T=%d,R=%d,B=%d) icon=(L=%d,T=%d,R=%d,B=%d)",
-               info.layerIndex, info.isExpandedHeader ? 1 : 0, info.indentDepth, (int)lbl,
-               colRect.left, colRect.top, colRect.right, colRect.bottom,
-               iconRect.left, iconRect.top, iconRect.right, iconRect.bottom);
+
+    // Record icon rect into S_visibleRows for Hover Preview & Drag-Drop visual cue
+    if (S_inPanoDraw) {
+        VisibleRowInfo* vr = nullptr;
+        for (auto& existing : S_visibleRows) {
+            if (existing.beeLayer == beeLayer) { vr = &existing; break; }
+        }
+        if (!vr) {
+            S_visibleRows.push_back(VisibleRowInfo{});
+            vr = &S_visibleRows.back();
+        }
+        vr->tlLayer = self;
+        vr->beeLayer = beeLayer;
+        vr->compId = info.compId;
+        vr->layerId = info.layerId;
+        vr->labelIdx = lbl;
+        vr->isPrecomp = info.isPrecomp;
+        vr->isExpandedHeader = info.isExpandedHeader;
+        vr->isSelected = isSel;
+        vr->iconRect = iconRect;
+        vr->hasIconRect = true;
     }
-    DrawFolderIcon(drawbot, iconRect, lbl, info.isExpandedHeader, isSel);
+
+    // Spring-open folder icon visually when hovering a layer drag over this closed folder!
+    bool drawOpen = info.isExpandedHeader || (S_inLayerDrag && S_dropTargetLayerId == info.layerId && S_dropTargetCompId == info.compId);
+    DrawFolderIcon(drawbot, iconRect, lbl, drawOpen, isSel);
 }
 
 static void Hook_TLLayer_DrawName(void* self, void* drawbot) {
@@ -797,6 +1320,9 @@ static void Hook_TLLayer_GetRenameInfo(void* self, int16_t a1, void* renameInfo)
 }
 
 static void Hook_TLLayer_Draw(void* self, void* drawbot) {
+    if (!S_tlLayerVptr && self) {
+        S_tlLayerVptr = *(void**)self;
+    }
     S_orig_TLLayer_Draw(self, drawbot);
 
     if (!S_visualsEnabled || !drawbot || !S_paintRectF) return;
@@ -814,6 +1340,29 @@ static void Hook_TLLayer_Draw(void* self, void* drawbot) {
     int16_t boxLeft  = (int16_t)(fullRow.left + 1);
     int16_t boxRight = (nameCol.right > fullRow.left + 28) ? (int16_t)(nameCol.right - 1) : (int16_t)(fullRow.right - 1);
     if (boxRight <= boxLeft + 10 || fullRow.bottom <= fullRow.top) return;
+
+    // Record row geometry into S_visibleRows for Drag-Drop hit testing & Hover Preview
+    if (S_inPanoDraw) {
+        VisibleRowInfo* vr = nullptr;
+        for (auto& existing : S_visibleRows) {
+            if (existing.beeLayer == beeLayer) { vr = &existing; break; }
+        }
+        if (!vr) {
+            S_visibleRows.push_back(VisibleRowInfo{});
+            vr = &S_visibleRows.back();
+        }
+        vr->tlLayer = self;
+        vr->beeLayer = beeLayer;
+        vr->compId = info.compId;
+        vr->layerId = info.layerId;
+        vr->labelIdx = CallTLLayerGetLabel(self);
+        vr->isPrecomp = info.isPrecomp;
+        vr->isExpandedHeader = info.isExpandedHeader;
+        vr->isSelected = CallTLLayerIsSelected(self);
+        vr->fullRow = fullRow;
+        vr->boxLeft = boxLeft;
+        vr->boxRight = boxRight;
+    }
 
     // 1. Update per-frame outline accumulator for CTLOutlinePano::DrawDone
     if (S_inPanoDraw && !S_frameBoxes.empty()) {
@@ -873,12 +1422,26 @@ static void Hook_TLLayer_Draw(void* self, void* drawbot) {
 
 static void Hook_Pano_Dispose(void* self) {
     if (S_lastPano == self) S_lastPano = nullptr;
+    S_hoverTopic = nullptr;
+    S_visibleRows.clear();
+    HideHoverPreview();
     S_orig_Pano_Dispose(self);
+}
+
+static void Hook_Pano_SetRolloverTopic(void* self, void* topicPane, int16_t subpane, int32_t btnClass) {
+    S_orig_Pano_SetRolloverTopic(self, topicPane, subpane, btnClass);
+    if (topicPane && S_tlLayerVptr && *(void**)topicPane == S_tlLayerVptr) {
+        S_hoverTopic = topicPane;
+    } else {
+        S_hoverTopic = nullptr;
+    }
+    UpdateHoverPreviewFromCurrentMouse();
 }
 
 static void Hook_Pano_Draw(void* self, void* drawbot, M_Rect* dirtyRect) {
     S_lastPano = self;
     S_inPanoDraw = true;
+    S_visibleRows.clear();
     S_frameBoxes.clear();
     if (S_visualsEnabled && !S_groups.empty()) {
         S_frameBoxes.resize(S_groups.size());
@@ -960,7 +1523,119 @@ static void Hook_Pano_DrawDone(void* self, void* drawbot) {
         }
     }
 
+    // Paint glowing drop-target feedback when dragging layer(s) onto a closed precomp folder!
+    if (S_visualsEnabled && drawbot && S_paintRectF && S_inLayerDrag && S_dropTargetLayerId != 0) {
+        double x0 = (double)S_dropTargetBoxLeft;
+        double x1 = (double)S_dropTargetBoxRight;
+        double y0 = (double)S_dropTargetRow.top;
+        double y1 = (double)S_dropTargetRow.bottom;
+        if (x1 > x0 + 8.0 && y1 > y0 + 4.0) {
+            ColorRGBA fillCol   = GetAELabelColor(S_dropTargetLabel, 0.28f);
+            ColorRGBA borderCol = GetAELabelColor(S_dropTargetLabel, 0.98f);
+            S_paintRectF(drawbot, fillCol, M_FloatRect{x0, y0, x1, y1});
+            const double s = 1.5;
+            S_paintRectF(drawbot, borderCol, M_FloatRect{x0, y0, x1, y0 + s});
+            S_paintRectF(drawbot, borderCol, M_FloatRect{x0, y1 - s, x1, y1});
+            S_paintRectF(drawbot, borderCol, M_FloatRect{x0, y0, x0 + s, y1});
+            S_paintRectF(drawbot, borderCol, M_FloatRect{x1 - s, y0, x1, y1});
+        }
+    }
+
     S_orig_Pano_DrawDone(self, drawbot);
+}
+
+// ============================================================================
+// Drag & Drop onto Closed Precomp Folder Hooks
+// ============================================================================
+
+static void* Hook_TLLayer_DragReorderHitTest(
+    void* self,
+    int16_t adjY,
+    void* topicArray,
+    int16_t* outBarY,
+    int16_t* outSide)
+{
+    if (S_visualsEnabled && S_inLayerDrag && !S_visibleRows.empty()) {
+        M_Point pt = CallTLLayerGetLocalMouse(self);
+        const VisibleRowInfo* hit = nullptr;
+        for (const auto& r : S_visibleRows) {
+            if (!r.isPrecomp || r.isExpandedHeader || r.isSelected) continue;
+            int16_t rowH = (int16_t)(r.fullRow.bottom - r.fullRow.top);
+            if (rowH < 8) continue;
+            // Generous center drop zone (~65% of row height); top/bottom edges keep normal reorder between rows!
+            int16_t margin = std::max<int16_t>(3, (int16_t)(rowH / 5));
+            if (pt.v >= r.fullRow.top + margin && pt.v <= r.fullRow.bottom - margin) {
+                hit = &r;
+                break;
+            }
+        }
+
+        if (hit) {
+            bool changed = (S_dropTargetLayerId != hit->layerId || S_dropTargetCompId != hit->compId);
+            S_dropTargetCompId   = hit->compId;
+            S_dropTargetLayerId  = hit->layerId;
+            S_dropTargetLabel    = hit->labelIdx;
+            S_dropTargetRow      = hit->fullRow;
+            S_dropTargetBoxLeft  = hit->boxLeft;
+            S_dropTargetBoxRight = hit->boxRight;
+            if (changed) {
+                InvalidateLastPano();
+            }
+            // Setting *outBarY = -100 hides AE's blue separation bar & suppresses stray reorder on release
+            if (outBarY) *outBarY = -100;
+            if (outSide) *outSide = 0;
+            return nullptr;
+        } else if (S_dropTargetLayerId != 0) {
+            S_dropTargetLayerId = 0;
+            S_dropTargetCompId = 0;
+            InvalidateLastPano();
+        }
+    }
+
+    return S_orig_TLLayer_DragReorderHitTest(self, adjY, topicArray, outBarY, outSide);
+}
+
+static void Hook_TLLayer_DragReorder(void* self, M_Point startPt) {
+    HideHoverPreview();
+    S_inLayerDrag = true;
+    S_dropHandledInReorder = false;
+    S_dropTargetLayerId = 0;
+    S_dropTargetCompId = 0;
+
+    S_orig_TLLayer_DragReorder(self, startPt);
+
+    int32_t dropComp = S_dropTargetCompId;
+    int32_t dropLyr  = S_dropTargetLayerId;
+    bool handled     = S_dropHandledInReorder;
+
+    S_inLayerDrag = false;
+    S_dropHandledInReorder = false;
+    S_dropTargetLayerId = 0;
+    S_dropTargetCompId = 0;
+    InvalidateLastPano();
+
+    // Check if user released mouse over a closed folder without pressing Escape (keyCode 53)
+    if (!handled && dropLyr != 0 && dropComp != 0) {
+        bool escDown = CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)53);
+        if (!escDown) {
+            LogMsg("[DropIntoFolder] comp=%d targetLayer=%d", dropComp, dropLyr);
+            ScheduleAction(PendingOp::DropSelectedIntoPrecomp, dropComp, dropLyr, false);
+        }
+    }
+}
+
+static void Hook_TLLayer_ReorderSelection(void* self, int32_t newIdx) {
+    if (S_inLayerDrag && S_dropTargetLayerId != 0 && S_dropTargetCompId != 0) {
+        S_dropHandledInReorder = true;
+        int32_t dropComp = S_dropTargetCompId;
+        int32_t dropLyr  = S_dropTargetLayerId;
+        S_dropTargetLayerId = 0;
+        S_dropTargetCompId = 0;
+        LogMsg("[DropIntoFolder/Reorder] comp=%d targetLayer=%d", dropComp, dropLyr);
+        ScheduleAction(PendingOp::DropSelectedIntoPrecomp, dropComp, dropLyr, false);
+        return;
+    }
+    S_orig_TLLayer_ReorderSelection(self, newIdx);
 }
 
 static uint8_t Hook_TLLayer_DoClickNameAndIcon(void* self, const void* mouseEvent) {
@@ -1067,7 +1742,7 @@ static bool InstallTimelineHooks() {
     }
 
     if (!MakeRangeWritable(&S_vtbl_TLLayer[0], sizeof(void*) * 305) ||
-        !MakeRangeWritable(&S_vtbl_Pano[0],    sizeof(void*) * 245)) {
+        !MakeRangeWritable(&S_vtbl_Pano[0],    sizeof(void*) * 260)) {
         LogMsg("[Hooks] mach_vm_protect failed -> safe fallback");
         return false;
     }
@@ -1085,7 +1760,7 @@ static bool InstallTimelineHooks() {
     S_orig_Pano_Draw                  = (Fn_OutlinePano_Draw)S_vtbl_Pano[kSlot_Pano_Draw];
     S_orig_Pano_DrawDone              = (Fn_OutlinePano_DrawDone)S_vtbl_Pano[kSlot_Pano_DrawDone];
 
-    // Install vtable hooks
+    // Install core vtable hooks
     S_vtbl_TLLayer[kSlot_TLLayer_Draw]                = (void*)Hook_TLLayer_Draw;
     S_vtbl_TLLayer[kSlot_TLLayer_DrawName]            = (void*)Hook_TLLayer_DrawName;
     S_vtbl_TLLayer[kSlot_TLLayer_GetRenameInfo]       = (void*)Hook_TLLayer_GetRenameInfo;
@@ -1098,6 +1773,39 @@ static bool InstallTimelineHooks() {
     S_vtbl_Pano[kSlot_Pano_Draw]                      = (void*)Hook_Pano_Draw;
     S_vtbl_Pano[kSlot_Pano_DrawDone]                  = (void*)Hook_Pano_DrawDone;
 
+    // Anchor-verified optional hooks: Drag & Drop onto closed folders
+    void* anchorDragHit = dlsym(RTLD_DEFAULT, "_ZN10CTopicPane19DragReorder_HitTestEsP11CTopicArrayPsS2_");
+    void* anchorDrag    = dlsym(RTLD_DEFAULT, "_ZN10CTopicPane11DragReorderE7M_Point");
+    if (anchorDragHit && anchorDrag &&
+        S_vtbl_TLLayer[kSlot_TLLayer_DragReorderHitTest] == anchorDragHit &&
+        S_vtbl_TLLayer[kSlot_TLLayer_DragReorder]        == anchorDrag &&
+        S_vtbl_TLLayer[kSlot_TLLayer_ReorderSelection]   != nullptr) {
+        S_orig_TLLayer_DragReorderHitTest = (Fn_TLLayer_DragReorderHitTest)S_vtbl_TLLayer[kSlot_TLLayer_DragReorderHitTest];
+        S_orig_TLLayer_DragReorder        = (Fn_TLLayer_DragReorder)S_vtbl_TLLayer[kSlot_TLLayer_DragReorder];
+        S_orig_TLLayer_ReorderSelection   = (Fn_TLLayer_ReorderSelection)S_vtbl_TLLayer[kSlot_TLLayer_ReorderSelection];
+        S_vtbl_TLLayer[kSlot_TLLayer_DragReorderHitTest] = (void*)Hook_TLLayer_DragReorderHitTest;
+        S_vtbl_TLLayer[kSlot_TLLayer_DragReorder]        = (void*)Hook_TLLayer_DragReorder;
+        S_vtbl_TLLayer[kSlot_TLLayer_ReorderSelection]   = (void*)Hook_TLLayer_ReorderSelection;
+        LogMsg("[Hooks] Installed Drag & Drop onto closed folder hooks!");
+    } else {
+        LogMsg("[Hooks] DragReorder anchors did not match -> skipping drop-into-folder hook safely");
+    }
+
+    // Anchor-verified optional hook: Rollover tracking for Option+Hover preview
+    // Verified via exported secondary-vtable boundary anchors at [256] (typeinfo) & [259] (thunk GetSupervisor)
+    void* anchorPanoTI  = dlsym(RTLD_DEFAULT, "_ZTI14CTLOutlinePano");
+    void* anchorPanoSup = dlsym(RTLD_DEFAULT, "_ZThn48_N11CBureaucrat13GetSupervisorEv");
+    if (anchorPanoTI && anchorPanoSup &&
+        S_vtbl_Pano[256] == anchorPanoTI &&
+        S_vtbl_Pano[259] == anchorPanoSup &&
+        S_vtbl_Pano[kSlot_Pano_SetRolloverTopic] != nullptr) {
+        S_orig_Pano_SetRolloverTopic = (Fn_OutlinePano_SetRolloverTopic)S_vtbl_Pano[kSlot_Pano_SetRolloverTopic];
+        S_vtbl_Pano[kSlot_Pano_SetRolloverTopic] = (void*)Hook_Pano_SetRolloverTopic;
+        LogMsg("[Hooks] Installed SetRolloverTopic hook for Option+Hover preview!");
+    } else {
+        LogMsg("[Hooks] CTLOutlinePano rollover anchors did not match -> skipping hover preview hook safely");
+    }
+
     S_hooksInstalled = true;
     LogMsg("[Hooks] Installed native CTLLayer + CTLOutlinePano hooks successfully!");
     return true;
@@ -1106,6 +1814,9 @@ static bool InstallTimelineHooks() {
 static void RestoreTimelineHooks() {
     if (!S_hooksInstalled) return;
     if (S_vtbl_TLLayer) {
+        if (S_orig_TLLayer_DragReorderHitTest) S_vtbl_TLLayer[kSlot_TLLayer_DragReorderHitTest] = (void*)S_orig_TLLayer_DragReorderHitTest;
+        if (S_orig_TLLayer_DragReorder)        S_vtbl_TLLayer[kSlot_TLLayer_DragReorder]        = (void*)S_orig_TLLayer_DragReorder;
+        if (S_orig_TLLayer_ReorderSelection)   S_vtbl_TLLayer[kSlot_TLLayer_ReorderSelection]   = (void*)S_orig_TLLayer_ReorderSelection;
         if (S_orig_TLLayer_Draw)               S_vtbl_TLLayer[kSlot_TLLayer_Draw]                = (void*)S_orig_TLLayer_Draw;
         if (S_orig_TLLayer_DrawName)           S_vtbl_TLLayer[kSlot_TLLayer_DrawName]            = (void*)S_orig_TLLayer_DrawName;
         if (S_orig_TLLayer_GetRenameInfo)      S_vtbl_TLLayer[kSlot_TLLayer_GetRenameInfo]       = (void*)S_orig_TLLayer_GetRenameInfo;
@@ -1115,11 +1826,13 @@ static void RestoreTimelineHooks() {
         if (S_orig_TLLayer_DoubleClick)        S_vtbl_TLLayer[kSlot_TLLayer_DoubleClick]         = (void*)S_orig_TLLayer_DoubleClick;
     }
     if (S_vtbl_Pano) {
-        if (S_orig_Pano_Dispose)  S_vtbl_Pano[kSlot_Pano_Dispose]  = (void*)S_orig_Pano_Dispose;
-        if (S_orig_Pano_Draw)     S_vtbl_Pano[kSlot_Pano_Draw]     = (void*)S_orig_Pano_Draw;
-        if (S_orig_Pano_DrawDone) S_vtbl_Pano[kSlot_Pano_DrawDone] = (void*)S_orig_Pano_DrawDone;
+        if (S_orig_Pano_Dispose)          S_vtbl_Pano[kSlot_Pano_Dispose]          = (void*)S_orig_Pano_Dispose;
+        if (S_orig_Pano_Draw)             S_vtbl_Pano[kSlot_Pano_Draw]             = (void*)S_orig_Pano_Draw;
+        if (S_orig_Pano_DrawDone)         S_vtbl_Pano[kSlot_Pano_DrawDone]         = (void*)S_orig_Pano_DrawDone;
+        if (S_orig_Pano_SetRolloverTopic) S_vtbl_Pano[kSlot_Pano_SetRolloverTopic] = (void*)S_orig_Pano_SetRolloverTopic;
     }
     S_lastPano = nullptr;
+    S_hoverTopic = nullptr;
     S_hooksInstalled = false;
     LogMsg("[Hooks] Restored original vtables cleanly.");
 }
@@ -1179,6 +1892,11 @@ static A_Err CommandHook(
         if (handledPB) *handledPB = TRUE;
         return A_Err_NONE;
     }
+    if (command == S_cmdGroupOpen) {
+        ScheduleAction(PendingOp::GroupSelectedOpen, 0, 0, false);
+        if (handledPB) *handledPB = TRUE;
+        return A_Err_NONE;
+    }
     if (command == S_cmdFoldAll) {
         ScheduleAction(PendingOp::FoldAll, 0, 0, false);
         if (handledPB) *handledPB = TRUE;
@@ -1186,10 +1904,8 @@ static A_Err CommandHook(
     }
     if (command == S_cmdVisuals) {
         S_visualsEnabled = !S_visualsEnabled;
-        if (S_lastPano && S_vtbl_Pano) {
-            auto fnInval = reinterpret_cast<Fn_OutlinePano_InvalPano>(S_vtbl_Pano[kSlot_Pano_InvalPano]);
-            if (fnInval) fnInval(S_lastPano, 1);
-        }
+        if (!S_visualsEnabled) HideHoverPreview();
+        InvalidateLastPano();
         if (handledPB) *handledPB = TRUE;
         return A_Err_NONE;
     }
@@ -1211,6 +1927,7 @@ static A_Err UpdateMenuHook(
     try {
         AEGP_SuiteHandler suites(sP);
         suites.CommandSuite1()->AEGP_EnableCommand(S_cmdToggle);
+        suites.CommandSuite1()->AEGP_EnableCommand(S_cmdGroupOpen);
         suites.CommandSuite1()->AEGP_EnableCommand(S_cmdFoldAll);
         suites.CommandSuite1()->AEGP_EnableCommand(S_cmdVisuals);
         suites.CommandSuite1()->AEGP_CheckMarkMenuCommand(S_cmdVisuals, S_visualsEnabled ? TRUE : FALSE);
@@ -1226,10 +1943,26 @@ static A_Err DeathHook(
         [NSEvent removeMonitor:S_keyEventMonitor];
         S_keyEventMonitor = nil;
     }
+    if (S_hoverEventMonitor != nil) {
+        [NSEvent removeMonitor:S_hoverEventMonitor];
+        S_hoverEventMonitor = nil;
+    }
+    HideHoverPreview();
+    ClearThumbCache();
+    if (S_previewPanel != nil) {
+        [S_previewPanel close];
+        [S_previewPanel release];
+        S_previewPanel = nil;
+    }
+    if (S_previewImageView != nil)  { [S_previewImageView release];  S_previewImageView = nil; }
+    if (S_previewTitleLabel != nil) { [S_previewTitleLabel release]; S_previewTitleLabel = nil; }
+    if (S_previewMetaLabel != nil)  { [S_previewMetaLabel release];  S_previewMetaLabel = nil; }
+    if (S_previewRootView != nil)   { [S_previewRootView release];   S_previewRootView = nil; }
     RestoreTimelineHooks();
     S_layerMap.clear();
     S_groups.clear();
     S_frameBoxes.clear();
+    S_visibleRows.clear();
     return A_Err_NONE;
 }
 
@@ -1263,12 +1996,15 @@ extern "C" __attribute__((visibility("default"))) A_Err EntryPointFunc(
 
     // Register menu commands under Layer menu
     ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdToggle));
+    ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdGroupOpen));
     ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdFoldAll));
     ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdVisuals));
 
     if (!err) {
         suites.CommandSuite1()->AEGP_InsertMenuCommand(
             S_cmdToggle, "PrecompUnfold: Toggle Precomp Inline (Opt+E)", AEGP_Menu_LAYER, AEGP_MENU_INSERT_AT_BOTTOM);
+        suites.CommandSuite1()->AEGP_InsertMenuCommand(
+            S_cmdGroupOpen, "PrecompUnfold: Group Selected into Open Folder (Opt+G)", AEGP_Menu_LAYER, AEGP_MENU_INSERT_AT_BOTTOM);
         suites.CommandSuite1()->AEGP_InsertMenuCommand(
             S_cmdFoldAll, "PrecompUnfold: Fold All Precomps (Opt+Shift+E)", AEGP_Menu_LAYER, AEGP_MENU_INSERT_AT_BOTTOM);
         suites.CommandSuite1()->AEGP_InsertMenuCommand(
@@ -1281,26 +2017,54 @@ extern "C" __attribute__((visibility("default"))) A_Err EntryPointFunc(
     ERR(suites.RegisterSuite5()->AEGP_RegisterIdleHook(S_my_id, IdleHook, NULL));
     ERR(suites.RegisterSuite5()->AEGP_RegisterDeathHook(S_my_id, DeathHook, NULL));
 
-    // Install native timeline rendering & icon-click hooks
+    // Install native timeline rendering, icon-click, drag-drop & rollover hooks
     InstallTimelineHooks();
 
-    // Install local hotkey monitor: Option+E (toggle) and Option+Shift+E (fold all)
-    // Uses physical keyCode 14 ('E') so it works on both EN and RU keyboard layouts!
+    // Install local hotkey monitor:
+    //   Option+E (keyCode 14): Toggle Precomp Inline
+    //   Option+Shift+E:        Fold All Precomps
+    //   Option+G (keyCode 5):  Group Selected Layers into Open Folder
+    // Uses physical keyCodes so shortcuts work on both EN and RU keyboard layouts!
     if (!err && S_keyEventMonitor == nil) {
         S_keyEventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
                                                                   handler:^NSEvent* (NSEvent* event) {
             if ([event isARepeat]) return event;
             unsigned short code = [event keyCode];
-            if (code == 14) { // physical 'E' key (works in EN & RU layouts!)
+            if (code == 14 || code == 5) { // physical 'E' (14) or 'G' (5)
                 NSEventModifierFlags flags = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
                 bool opt   = (flags & NSEventModifierFlagOption) != 0;
                 bool shift = (flags & NSEventModifierFlagShift) != 0;
                 bool cmd   = (flags & NSEventModifierFlagCommand) != 0;
                 bool ctrl  = (flags & NSEventModifierFlagControl) != 0;
                 if (opt && !cmd && !ctrl && !IsUserTypingInTextField()) {
-                    ScheduleAction(shift ? PendingOp::FoldAll : PendingOp::ToggleSelected, 0, 0, true);
-                    return nil;
+                    if (code == 5) {
+                        if (!shift) {
+                            HideHoverPreview();
+                            ScheduleAction(PendingOp::GroupSelectedOpen, 0, 0, false);
+                            return nil;
+                        }
+                    } else {
+                        HideHoverPreview();
+                        ScheduleAction(shift ? PendingOp::FoldAll : PendingOp::ToggleSelected, 0, 0, true);
+                        return nil;
+                    }
                 }
+            }
+            return event;
+        }];
+    }
+
+    // Install local hover/modifier monitor for Option+Hover live frame preview over closed folder icons
+    if (!err && S_hoverEventMonitor == nil) {
+        NSEventMask hoverMask = NSEventMaskMouseMoved | NSEventMaskFlagsChanged |
+                                NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskScrollWheel;
+        S_hoverEventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:hoverMask
+                                                                    handler:^NSEvent* (NSEvent* event) {
+            NSEventType t = [event type];
+            if (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown || t == NSEventTypeScrollWheel) {
+                HideHoverPreview();
+            } else {
+                UpdateHoverPreviewFromCurrentMouse();
             }
             return event;
         }];

@@ -673,6 +673,43 @@
         return "g" + layerId + "_" + rnd;
     }
 
+    function _compContainsComp(rootComp, targetCompId, visited) {
+        if (!rootComp) return false;
+        if (rootComp.id === targetCompId) return true;
+        if (!visited) visited = {};
+        if (visited[rootComp.id]) return false;
+        visited[rootComp.id] = true;
+        for (var i = 1; i <= rootComp.numLayers; i++) {
+            var lyr = rootComp.layer(i);
+            if (_isPrecompLayer(lyr) && lyr.source) {
+                if (_compContainsComp(lyr.source, targetCompId, visited)) return true;
+            }
+        }
+        return false;
+    }
+
+    function _makeUniqueCompName(baseName) {
+        var clean = String(baseName || "Folder").replace(/^\s+|\s+$/g, "");
+        if (clean.length === 0) clean = "Folder";
+        if (clean.length > 24) clean = clean.substring(0, 24).replace(/\s+$/, "");
+        var existing = {};
+        if (app.project) {
+            for (var i = 1; i <= app.project.numItems; i++) {
+                var it = app.project.item(i);
+                if (it && (it instanceof CompItem)) {
+                    existing[it.name] = true;
+                }
+            }
+        }
+        var cand = clean + " Group";
+        if (!existing[cand]) return cand;
+        for (var n = 2; n < 1000; n++) {
+            cand = clean + " Group " + n;
+            if (!existing[cand]) return cand;
+        }
+        return clean + " Group " + Math.floor(Math.random() * 9000 + 1000);
+    }
+
     // =========================================================================
     // UNFOLD: Expand a precomp layer inline directly below itself
     // Assumes caller holds an open UndoGroup!
@@ -1270,6 +1307,428 @@
         return out;
     };
 
+    // =========================================================================
+    // GROUP SELECTED INTO OPEN FOLDER: Pre-compose selected layers & unfold!
+    // =========================================================================
+    $.global.__PU_groupSelectedOpen = function () {
+        var out = "ERR:unknown";
+        var undoOpen = false;
+        try {
+            var comp = app.project ? app.project.activeItem : null;
+            if (!comp || !(comp instanceof CompItem)) {
+                out = "ERR:no_comp";
+            } else {
+                var sel = comp.selectedLayers;
+                if (!sel || sel.length === 0) {
+                    out = "ERR:no_selection";
+                } else {
+                    var sorted = [];
+                    var i;
+                    for (i = 0; i < sel.length; i++) sorted.push(sel[i]);
+                    sorted.sort(function (a, b) { return a.index - b.index; });
+
+                    // Detect if all selected layers sit inside the same open folder
+                    var preRes = _resolveCompGroups(comp, false);
+                    var selIdSet = {};
+                    for (i = 0; i < sorted.length; i++) selIdSet[sorted[i].id] = true;
+
+                    // If a selected open folder header's children are also selected, drop redundant children
+                    // because folding the header first will pack them cleanly into that header.
+                    var openHeaderIds = [];
+                    var coveredBySelHeader = {};
+                    for (i = 0; i < sorted.length; i++) {
+                        var st = _parseTag(sorted[i].comment);
+                        if (st && st.type === "H" && st.gid && preRes.gidToHeader[st.gid]) {
+                            openHeaderIds.push(sorted[i].id);
+                            var hInfo = preRes.gidToHeader[st.gid];
+                            for (var ci = hInfo.idx + 1; ci <= hInfo.endIdx; ci++) {
+                                coveredBySelHeader[comp.layer(ci).id] = true;
+                            }
+                        }
+                    }
+
+                    var targetIds = [];
+                    for (i = 0; i < sorted.length; i++) {
+                        if (!coveredBySelHeader[sorted[i].id]) {
+                            targetIds.push(sorted[i].id);
+                        }
+                    }
+
+                    // Determine common enclosing open group (excluding headers we are grouping)
+                    var outerGid = "";
+                    var outerHeaderId = 0;
+                    var bestDepth = -1;
+                    for (var h = 0; h < preRes.headers.length; h++) {
+                        var candH = preRes.headers[h];
+                        if (selIdSet[candH.id]) continue;
+                        var allInside = true;
+                        for (i = 0; i < targetIds.length; i++) {
+                            var tl = _findLayerById(comp, targetIds[i]);
+                            if (!tl || tl.index <= candH.idx || tl.index > candH.endIdx) {
+                                allInside = false;
+                                break;
+                            }
+                        }
+                        if (allInside && candH.depth > bestDepth) {
+                            bestDepth = candH.depth;
+                            outerGid = candH.gid;
+                            outerHeaderId = candH.id;
+                        }
+                    }
+
+                    var firstLyr = _findLayerById(comp, targetIds[0]);
+                    var compName = _makeUniqueCompName(firstLyr ? firstLyr.name : "Folder");
+
+                    app.beginUndoGroup("PrecompUnfold: Group into Open Folder");
+                    undoOpen = true;
+
+                    // 1. Fold any selected open folder headers first so they nest cleanly
+                    for (i = openHeaderIds.length - 1; i >= 0; i--) {
+                        var oh = _findLayerById(comp, openHeaderIds[i]);
+                        if (oh) {
+                            var ohTag = _parseTag(oh.comment);
+                            if (ohTag && ohTag.type === "H") {
+                                _foldPrecomp(comp, oh);
+                            }
+                        }
+                    }
+
+                    // 2. Collect final layer indices to precompose & strip temporary PU child tags
+                    var indices = [];
+                    var lockedStates = [];
+                    for (i = 0; i < targetIds.length; i++) {
+                        var gl = _findLayerById(comp, targetIds[i]);
+                        if (!gl) continue;
+                        if (gl.locked) {
+                            lockedStates.push(gl.id);
+                            _setSafeLocked(gl, false);
+                        }
+                        var gt = _parseTag(gl.comment);
+                        if (gt && gt.type === "C") {
+                            try { gl.comment = _stripTag(gl.comment); } catch (eTag) {}
+                        }
+                        indices.push(gl.index);
+                    }
+                    indices.sort(function (a, b) { return a - b; });
+
+                    if (indices.length === 0) {
+                        out = "ERR:no_layers";
+                    } else {
+                        var existingLayerIds = {};
+                        for (i = 1; i <= comp.numLayers; i++) existingLayerIds[comp.layer(i).id] = true;
+
+                        var newComp = comp.layers.precompose(indices, compName, true);
+
+                        // Locate newly created precomp layer in comp
+                        var newPreLyr = null;
+                        for (i = 1; i <= comp.numLayers; i++) {
+                            var cl = comp.layer(i);
+                            if (!existingLayerIds[cl.id] && _isPrecompLayer(cl) && cl.source && cl.source.id === newComp.id) {
+                                newPreLyr = cl;
+                                break;
+                            }
+                        }
+                        if (!newPreLyr) {
+                            for (i = 1; i <= comp.numLayers; i++) {
+                                var cl2 = comp.layer(i);
+                                if (_isPrecompLayer(cl2) && cl2.source && cl2.source.id === newComp.id) {
+                                    newPreLyr = cl2;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!newPreLyr) {
+                            out = "ERR:precomp_not_found";
+                        } else {
+                            // Preserve nesting inside enclosing open folder if all selected layers came from it
+                            if (outerGid && outerHeaderId) {
+                                var outerHdr = _findLayerById(comp, outerHeaderId);
+                                if (outerHdr) {
+                                    var outerHp = "0";
+                                    try {
+                                        newPreLyr.parent = outerHdr;
+                                        if (newPreLyr.parent === outerHdr) outerHp = "1";
+                                    } catch (ePar) {}
+                                    try {
+                                        newPreLyr.comment = _appendTag("", "C;gid=" + outerGid + ";hp=" + outerHp);
+                                    } catch (eCmt) {}
+                                    var gState = _getCompState(comp.id);
+                                    if (!gState.members[outerGid]) gState.members[outerGid] = {};
+                                    gState.members[outerGid][newPreLyr.id] = true;
+                                }
+                            }
+
+                            // Immediately unfold the newly created precomp so it opens as a live folder!
+                            var uRes = _unfoldPrecomp(comp, newPreLyr);
+                            if (uRes.ok) {
+                                var finalHdr = _findLayerById(comp, newPreLyr.id);
+                                if (finalHdr) {
+                                    try {
+                                        for (var d = 1; d <= comp.numLayers; d++) {
+                                            if (comp.layer(d).selected) comp.layer(d).selected = false;
+                                        }
+                                        finalHdr.selected = true;
+                                    } catch (eSel2) {}
+                                }
+                                out = "OK:group:" + indices.length;
+                            } else {
+                                out = "ERR:" + (uRes.error || "unfold_failed");
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (err) {
+            out = "ERR:" + String(err);
+        } finally {
+            if (undoOpen) {
+                try { app.endUndoGroup(); } catch (eEnd) {}
+            }
+        }
+        return out;
+    };
+
+    // =========================================================================
+    // DROP SELECTED INTO CLOSED PRECOMP: Move dragged layer(s) into closed folder
+    // =========================================================================
+    $.global.__PU_dropSelectedIntoPrecomp = function (compItemId, targetLayerId) {
+        var out = "ERR:unknown";
+        var undoOpen = false;
+        try {
+            var comp = compItemId ? _findCompById(compItemId) : null;
+            if (!comp) {
+                var act = app.project ? app.project.activeItem : null;
+                if (act && (act instanceof CompItem)) comp = act;
+            }
+            if (!comp) {
+                out = "ERR:no_comp";
+            } else {
+                var targetLyr = _findLayerById(comp, targetLayerId);
+                if (!targetLyr || !_isPrecompLayer(targetLyr)) {
+                    out = "ERR:invalid_target";
+                } else {
+                    var targetTag = _parseTag(targetLyr.comment);
+                    if (targetTag && targetTag.type === "H") {
+                        out = "ERR:target_is_open";
+                    } else {
+                        var destComp = targetLyr.source;
+                        if (!destComp || destComp.id === comp.id) {
+                            out = "ERR:invalid_dest_comp";
+                        } else {
+                            var sel = comp.selectedLayers;
+                            if (!sel || sel.length === 0) {
+                                out = "ERR:no_selection";
+                            } else {
+                                var sorted = [];
+                                var i;
+                                for (i = 0; i < sel.length; i++) {
+                                    var sl = sel[i];
+                                    if (sl.id === targetLyr.id) continue;
+                                    // Prevent circular precomp nesting (dropping A into B when A contains B)
+                                    if (_isPrecompLayer(sl) && sl.source && _compContainsComp(sl.source, destComp.id, {})) {
+                                        continue;
+                                    }
+                                    sorted.push(sl);
+                                }
+                                sorted.sort(function (a, b) { return a.index - b.index; });
+
+                                if (sorted.length === 0) {
+                                    out = "ERR:nothing_droppable";
+                                } else {
+                                    var preRes = _resolveCompGroups(comp, false);
+                                    var openHeaderIds = [];
+                                    var coveredBySelHeader = {};
+                                    for (i = 0; i < sorted.length; i++) {
+                                        var st = _parseTag(sorted[i].comment);
+                                        if (st && st.type === "H" && st.gid && preRes.gidToHeader[st.gid]) {
+                                            openHeaderIds.push(sorted[i].id);
+                                            var hInfo = preRes.gidToHeader[st.gid];
+                                            for (var ci = hInfo.idx + 1; ci <= hInfo.endIdx; ci++) {
+                                                coveredBySelHeader[comp.layer(ci).id] = true;
+                                            }
+                                        }
+                                    }
+
+                                    var dragIds = [];
+                                    for (i = 0; i < sorted.length; i++) {
+                                        if (!coveredBySelHeader[sorted[i].id]) {
+                                            dragIds.push(sorted[i].id);
+                                        }
+                                    }
+
+                                    app.beginUndoGroup("PrecompUnfold: Drop into Precomp");
+                                    undoOpen = true;
+
+                                    // Fold any selected open folder headers first
+                                    for (i = openHeaderIds.length - 1; i >= 0; i--) {
+                                        var oh = _findLayerById(comp, openHeaderIds[i]);
+                                        if (oh) {
+                                            var ohTag = _parseTag(oh.comment);
+                                            if (ohTag && ohTag.type === "H") {
+                                                _foldPrecomp(comp, oh);
+                                            }
+                                        }
+                                    }
+
+                                    targetLyr = _findLayerById(comp, targetLayerId);
+                                    if (!targetLyr) {
+                                        out = "ERR:target_lost";
+                                    } else {
+                                        var dragLayers = [];
+                                        for (i = 0; i < dragIds.length; i++) {
+                                            var dl = _findLayerById(comp, dragIds[i]);
+                                            if (dl && dl.id !== targetLyr.id) dragLayers.push(dl);
+                                        }
+                                        dragLayers.sort(function (a, b) { return a.index - b.index; });
+
+                                        var M = dragLayers.length;
+                                        if (M === 0) {
+                                            out = "ERR:no_layers";
+                                        } else {
+                                            var dt = targetLyr.startTime;
+                                            var targetId = targetLyr.id;
+                                            var targetWasLocked = !!targetLyr.locked;
+                                            if (targetWasLocked) _setSafeLocked(targetLyr, false);
+
+                                            var idToLocalIdx = {};
+                                            for (i = 0; i < M; i++) idToLocalIdx[dragLayers[i].id] = i;
+
+                                            var dragMeta = [];
+                                            for (i = 0; i < M; i++) {
+                                                var dLyr = dragLayers[i];
+                                                var wasLocked = !!dLyr.locked;
+                                                if (wasLocked) _setSafeLocked(dLyr, false);
+
+                                                var curParent = null;
+                                                try { curParent = dLyr.parent; } catch (eP) { curParent = null; }
+                                                var relParent = -1;
+                                                if (curParent && curParent.id !== targetId && typeof idToLocalIdx[curParent.id] !== "undefined") {
+                                                    relParent = idToLocalIdx[curParent.id];
+                                                }
+
+                                                // Convert unparented (or externally parented) top-level dropped layers into targetLyr's space
+                                                // so their visual screen position/scale/rotation stays pixel-identical inside the precomp!
+                                                if (relParent < 0 && (!curParent || curParent.id !== targetId)) {
+                                                    try {
+                                                        dLyr.parent = targetLyr;
+                                                    } catch (eRep) {}
+                                                }
+
+                                                var tmInfo = _getTrackMatteInfo(dLyr, dLyr.index);
+                                                var tmRelIdx = -1;
+                                                if (tmInfo.matteLayer && typeof idToLocalIdx[tmInfo.matteLayer.id] !== "undefined") {
+                                                    tmRelIdx = idToLocalIdx[tmInfo.matteLayer.id];
+                                                }
+
+                                                dragMeta.push({
+                                                    lyr: dLyr,
+                                                    wasLocked: wasLocked,
+                                                    relParent: relParent,
+                                                    tmType: tmInfo.type,
+                                                    tmRelIdx: tmRelIdx,
+                                                    cleanComment: _stripTag(dLyr.comment)
+                                                });
+                                            }
+
+                                            // Copy all dropped layers into destComp
+                                            var newCopies = new Array(M);
+                                            var copyFailed = false;
+                                            for (i = 0; i < M; i++) {
+                                                newCopies[i] = _copyLayerToCompSafe(dragMeta[i].lyr, destComp);
+                                                if (!newCopies[i]) {
+                                                    copyFailed = true;
+                                                    break;
+                                                }
+                                                _setSafeLocked(newCopies[i], false);
+                                            }
+
+                                            if (copyFailed) {
+                                                out = "ERR:copy_failed";
+                                            } else {
+                                                // Insert at top of destComp preserving exact relative order 0..M-1
+                                                for (i = M - 1; i >= 0; i--) {
+                                                    newCopies[i].moveToBeginning();
+                                                }
+
+                                                // Shift startTime into precomp's local timeline & clean comments
+                                                for (i = 0; i < M; i++) {
+                                                    var dst = newCopies[i];
+                                                    try { dst.comment = dragMeta[i].cleanComment; } catch (eC) {}
+                                                    if (Math.abs(dt) > 1e-7) {
+                                                        try { dst.startTime = dst.startTime - dt; } catch (eT) {}
+                                                    }
+                                                }
+
+                                                // Restore internal parenting (top-level dropped layers become unparented in destComp)
+                                                for (i = 0; i < M; i++) {
+                                                    if (dragMeta[i].relParent >= 0) {
+                                                        try { newCopies[i].setParentWithJump(newCopies[dragMeta[i].relParent]); } catch (eP2) {}
+                                                    } else {
+                                                        try { newCopies[i].setParentWithJump(null); } catch (eP3) {}
+                                                    }
+                                                }
+
+                                                // Restore internal Track Mattes
+                                                for (i = 0; i < M; i++) {
+                                                    if (dragMeta[i].tmType !== TrackMatteType.NO_TRACK_MATTE && dragMeta[i].tmRelIdx >= 0) {
+                                                        _applyTrackMatte(newCopies[i], newCopies[dragMeta[i].tmRelIdx], dragMeta[i].tmType);
+                                                    }
+                                                }
+
+                                                // Restore lock states in destComp
+                                                for (i = 0; i < M; i++) {
+                                                    if (dragMeta[i].wasLocked) {
+                                                        _setSafeLocked(newCopies[i], true);
+                                                    }
+                                                }
+
+                                                // Remove moved layers from parent comp
+                                                for (i = M - 1; i >= 0; i--) {
+                                                    if (dragMeta[i].lyr) {
+                                                        _setSafeLocked(dragMeta[i].lyr, false);
+                                                        dragMeta[i].lyr.remove();
+                                                    }
+                                                }
+
+                                                // Restore target lock state & select target precomp folder
+                                                targetLyr = _findLayerById(comp, targetId);
+                                                if (targetLyr) {
+                                                    if (targetWasLocked) _setSafeLocked(targetLyr, true);
+                                                    try {
+                                                        for (var d2 = 1; d2 <= comp.numLayers; d2++) {
+                                                            if (comp.layer(d2).selected) comp.layer(d2).selected = false;
+                                                        }
+                                                        targetLyr.selected = true;
+                                                    } catch (eSel3) {}
+                                                }
+
+                                                // Refresh runtime state prevIds
+                                                var dState = _getCompState(comp.id);
+                                                var postDropIds = [];
+                                                for (i = 1; i <= comp.numLayers; i++) postDropIds.push(comp.layer(i).id);
+                                                dState.prevIds = postDropIds;
+
+                                                out = "OK:drop:" + M;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (err) {
+            out = "ERR:" + String(err);
+        } finally {
+            if (undoOpen) {
+                try { app.endUndoGroup(); } catch (eEnd) {}
+            }
+        }
+        return out;
+    };
+
     // Fast structural scan for C++ AEGP renderer & live reorder/adoption tracker
     $.global.__PU_scanComp = function (compItemId, isUndo) {
         try {
@@ -1331,5 +1790,5 @@
         }
     };
 
-    $.global.__PU_CORE_VERSION = 3;
+    $.global.__PU_CORE_VERSION = 4;
 })();
