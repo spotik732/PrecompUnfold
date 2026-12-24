@@ -63,8 +63,14 @@ static std::atomic<int> S_pendingOp{0};
 static bool S_coreScriptLoaded = false;
 static bool S_forceRefresh = false;
 static bool S_pendingUndoFlag = false;
+static int  S_inScriptExec = 0;
 static int32_t S_cachedCompId = 0;
 static uint64_t S_lastFingerprint = 0;
+
+struct ScopedScriptGuard {
+    ScopedScriptGuard()  { ++S_inScriptExec; }
+    ~ScopedScriptGuard() { --S_inScriptExec; }
+};
 
 // ============================================================================
 // Logging (%TEMP%\precomp_unfold.log)
@@ -97,7 +103,8 @@ static void LogMsg(const char* fmt, ...) {
 // ============================================================================
 
 static std::string RunExtendScript(const char* codeUtf8) {
-    if (!sP || !codeUtf8 || codeUtf8[0] == '\0') return "";
+    if (!sP || !codeUtf8 || codeUtf8[0] == '\0' || S_inScriptExec > 0) return "";
+    ScopedScriptGuard guard;
     try {
         AEGP_SuiteHandler suites(sP);
         AEGP_MemHandle outResultH = nullptr;
@@ -288,7 +295,7 @@ static inline uint64_t MixHash(uint64_t h, uint64_t v) {
 }
 
 static void SyncCompStructureIfNeeded(bool force) {
-    if (!sP) return;
+    if (!sP || S_inScriptExec > 0) return;
     AEGP_SuiteHandler suites(sP);
 
     AEGP_ItemH activeItem = nullptr;
@@ -366,10 +373,16 @@ static A_Err IdleHook(
     (void)plugin_refconP;
     (void)refconP;
     try {
+        if (S_inScriptExec > 0) return A_Err_NONE;
+        const bool mouseDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                               ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        if (mouseDown) return A_Err_NONE;
+
         if (S_pendingOp.load(std::memory_order_acquire) != static_cast<int>(PendingOp::None)) {
             ProcessPendingAction();
             S_forceRefresh = true;
             if (max_sleepPL) *max_sleepPL = 1;
+            return A_Err_NONE;
         }
         bool force = S_forceRefresh;
         S_forceRefresh = false;

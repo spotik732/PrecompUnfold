@@ -6,6 +6,7 @@
     var TAG_PREFIX = "[[PU:";
     var TAG_SUFFIX = "]]";
     var PROXY_FX_NAME = "[PU] Group Proxy";
+    var _puBusy = false;
 
     function _installTransparentProxy(headerLyr) {
         var origFxActive = true;
@@ -1115,6 +1116,8 @@
     // =========================================================================
 
     $.global.__PU_toggleByLayerID = function (compItemId, layerId, allowMulti) {
+        if (_puBusy) return "ERR:busy";
+        _puBusy = true;
         var out = "ERR:unknown";
         var undoOpen = false;
         try {
@@ -1185,11 +1188,14 @@
             if (undoOpen) {
                 try { app.endUndoGroup(); } catch (eEnd) {}
             }
+            _puBusy = false;
         }
         return out;
     };
 
     $.global.__PU_toggleSelected = function () {
+        if (_puBusy) return "ERR:busy";
+        _puBusy = true;
         var out = "ERR:unknown";
         var undoOpen = false;
         try {
@@ -1256,11 +1262,14 @@
             if (undoOpen) {
                 try { app.endUndoGroup(); } catch (eEnd) {}
             }
+            _puBusy = false;
         }
         return out;
     };
 
     $.global.__PU_foldAll = function () {
+        if (_puBusy) return "ERR:busy";
+        _puBusy = true;
         var out = "ERR:unknown";
         var undoOpen = false;
         try {
@@ -1303,6 +1312,7 @@
             if (undoOpen) {
                 try { app.endUndoGroup(); } catch (eEnd) {}
             }
+            _puBusy = false;
         }
         return out;
     };
@@ -1311,6 +1321,8 @@
     // GROUP SELECTED INTO OPEN FOLDER: Pre-compose selected layers & unfold!
     // =========================================================================
     $.global.__PU_groupSelectedOpen = function () {
+        if (_puBusy) return "ERR:busy";
+        _puBusy = true;
         var out = "ERR:unknown";
         var undoOpen = false;
         try {
@@ -1485,6 +1497,7 @@
             if (undoOpen) {
                 try { app.endUndoGroup(); } catch (eEnd) {}
             }
+            _puBusy = false;
         }
         return out;
     };
@@ -1493,6 +1506,8 @@
     // DROP SELECTED INTO CLOSED PRECOMP: Move dragged layer(s) into closed folder
     // =========================================================================
     $.global.__PU_dropSelectedIntoPrecomp = function (compItemId, targetLayerId) {
+        if (_puBusy) return "ERR:busy";
+        _puBusy = true;
         var out = "ERR:unknown";
         var undoOpen = false;
         try {
@@ -1725,12 +1740,14 @@
             if (undoOpen) {
                 try { app.endUndoGroup(); } catch (eEnd) {}
             }
+            _puBusy = false;
         }
         return out;
     };
 
     // Fast structural scan for C++ AEGP renderer & live reorder/adoption tracker
     $.global.__PU_scanComp = function (compItemId, isUndo) {
+        if (_puBusy) return "";
         try {
             var comp = compItemId ? _findCompById(compItemId) : null;
             if (!comp) {

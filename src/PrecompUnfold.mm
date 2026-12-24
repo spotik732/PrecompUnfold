@@ -197,8 +197,29 @@ struct PendingAction {
 static PendingAction S_pending;
 static bool          S_forceRefresh = true;
 static bool          S_pendingUndoFlag = false;
+static int           S_inScriptExec = 0;
 static uint64_t      S_lastFingerprint = 0;
 static int32_t       S_cachedCompId = 0;
+
+struct ScopedScriptGuard {
+    ScopedScriptGuard()  { ++S_inScriptExec; }
+    ~ScopedScriptGuard() { --S_inScriptExec; }
+};
+
+static void WakeAEEventLoop() {
+    NSEvent* ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                     location:NSZeroPoint
+                                modifierFlags:0
+                                    timestamp:0
+                                 windowNumber:0
+                                      context:nil
+                                      subtype:0x5055
+                                        data1:0
+                                        data2:0];
+    if (ev) {
+        [NSApp postEvent:ev atStart:NO];
+    }
+}
 
 struct GroupDef {
     std::string gid;
@@ -415,7 +436,8 @@ static inline int32_t CallTLLayerSumCellHeight(void* tlLayer) {
 // ============================================================================
 
 static std::string RunExtendScript(const std::string& code) {
-    if (!sP) return "";
+    if (!sP || S_inScriptExec > 0) return "";
+    ScopedScriptGuard guard;
     try {
         AEGP_SuiteHandler suites(sP);
         AEGP_MemHandle outResultH = nullptr;
@@ -473,7 +495,7 @@ static inline uint64_t MixHash(uint64_t h, uint64_t v) {
 }
 
 static void RefreshCompCacheIfNeeded(bool force) {
-    if (!sP) return;
+    if (!sP || S_inScriptExec > 0 || S_inLayerDrag) return;
     AEGP_SuiteHandler suites(sP);
 
     AEGP_ItemH activeItem = nullptr;
@@ -980,7 +1002,11 @@ static bool RenderPrecompThumbnail(
 
 static void ExecuteQueuedHoverPreview() {
     S_previewRenderQueued = false;
-    if (S_previewTargetCompId == 0 || S_previewTargetLayerId == 0 || S_inLayerDrag) {
+    if (S_inScriptExec > 0 || S_inLayerDrag || S_previewTargetCompId == 0 || S_previewTargetLayerId == 0) {
+        HideHoverPreview();
+        return;
+    }
+    if ([NSEvent pressedMouseButtons] != 0) {
         HideHoverPreview();
         return;
     }
@@ -1082,18 +1108,16 @@ static void UpdateHoverPreviewFromCurrentMouse() {
 
     if (!S_previewRenderQueued) {
         S_previewRenderQueued = true;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            ExecuteQueuedHoverPreview();
-        });
+        WakeAEEventLoop();
     }
 }
 
 // ============================================================================
-// Execute Queued Action Safely on Main Thread
+// Execute Queued Action Safely on AE Top-Level IdleHook (Never Re-entrant!)
 // ============================================================================
 
 static void ProcessPendingAction() {
-    if (S_pending.op == PendingOp::None || !sP) return;
+    if (S_pending.op == PendingOp::None || !sP || S_inScriptExec > 0 || S_inLayerDrag) return;
     PendingAction act = S_pending;
     S_pending = PendingAction{};
 
@@ -1130,9 +1154,7 @@ static void ScheduleAction(PendingOp op, int32_t compId, int32_t layerId, bool a
     S_pending.compId = compId;
     S_pending.layerId = layerId;
     S_pending.allowMulti = allowMulti;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        ProcessPendingAction();
-    });
+    WakeAEEventLoop();
 }
 
 // ============================================================================
@@ -1867,8 +1889,18 @@ static A_Err IdleHook(
     A_long* max_sleepPL)
 {
     try {
+        // Never invoke ExtendScript or AEGP Render re-entrantly or while mouse button is held
+        // (AE may hold an internal modal drag / scrub UndoGroup while mouse is pressed!)
+        if (S_inScriptExec > 0 || S_inLayerDrag || [NSEvent pressedMouseButtons] != 0) {
+            return A_Err_NONE;
+        }
         if (S_pending.op != PendingOp::None) {
             ProcessPendingAction();
+            if (max_sleepPL) *max_sleepPL = 1;
+            return A_Err_NONE;
+        }
+        if (S_previewRenderQueued) {
+            ExecuteQueuedHoverPreview();
         }
         bool force = S_forceRefresh;
         S_forceRefresh = false;
@@ -2055,13 +2087,19 @@ extern "C" __attribute__((visibility("default"))) A_Err EntryPointFunc(
     }
 
     // Install local hover/modifier monitor for Option+Hover live frame preview over closed folder icons
+    // Also wakes AE's IdleHook right on LeftMouseUp so queued icon clicks execute immediately after release!
     if (!err && S_hoverEventMonitor == nil) {
         NSEventMask hoverMask = NSEventMaskMouseMoved | NSEventMaskFlagsChanged |
-                                NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskScrollWheel;
+                                NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                                NSEventMaskRightMouseDown | NSEventMaskScrollWheel;
         S_hoverEventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:hoverMask
                                                                     handler:^NSEvent* (NSEvent* event) {
             NSEventType t = [event type];
-            if (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown || t == NSEventTypeScrollWheel) {
+            if (t == NSEventTypeLeftMouseUp) {
+                if (S_pending.op != PendingOp::None) {
+                    WakeAEEventLoop();
+                }
+            } else if (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown || t == NSEventTypeScrollWheel) {
                 HideHoverPreview();
             } else {
                 UpdateHoverPreviewFromCurrentMouse();
