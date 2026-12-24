@@ -75,6 +75,7 @@ using Fn_CAppearance_GetColor = RGBColor16 (*)(void* appearance, int32_t colorTy
 using Fn_GetTopicBackColor = const ColorRGBA* (*)(bool isSelected);
 using Fn_MouseEvent_GetClickCount = int32_t (*)(const void* mouseEvent);
 using Fn_MouseEvent_IsContextClick = bool (*)(const void* mouseEvent);
+using Fn_CView_GetLocalMouse = M_Point (*)(void* view);
 
 // CTLLayer / CTLOutlinePano vtable method signatures
 using Fn_TLLayer_Draw = void (*)(void* self, void* drawbot);
@@ -112,6 +113,7 @@ static void**                      S_gAppearancePtr = nullptr;
 static Fn_GetTopicBackColor        S_getTopicBackColor = nullptr;
 static Fn_MouseEvent_GetClickCount S_getClickCount = nullptr;
 static Fn_MouseEvent_IsContextClick S_isContextClick = nullptr;
+static Fn_CView_GetLocalMouse      S_viewGetLocalMouse = nullptr;
 
 // Vtable slot indices in _ZTV8CTLLayer and _ZTV14CTLOutlinePano (AE 25.1 arm64)
 static constexpr size_t kSlot_TLLayer_DragReorderHitTest = 78;
@@ -134,11 +136,9 @@ static constexpr size_t kSlot_Pano_Dispose               = 3;
 static constexpr size_t kSlot_Pano_Draw                  = 122;
 static constexpr size_t kSlot_Pano_DrawDone              = 174;
 static constexpr size_t kSlot_Pano_InvalPano             = 239;
-static constexpr size_t kSlot_Pano_SetRolloverTopic      = 245;
 
 static void** S_vtbl_TLLayer = nullptr;
 static void** S_vtbl_Pano    = nullptr;
-static void*  S_tlLayerVptr  = nullptr;
 static bool   S_hooksInstalled = false;
 static void*  S_lastPano     = nullptr;
 static bool   S_loggedFirstDraw = false;
@@ -157,7 +157,6 @@ static Fn_TLLayer_DoubleClick        S_orig_TLLayer_DoubleClick = nullptr;
 static Fn_OutlinePano_Dispose          S_orig_Pano_Dispose = nullptr;
 static Fn_OutlinePano_Draw             S_orig_Pano_Draw = nullptr;
 static Fn_OutlinePano_DrawDone         S_orig_Pano_DrawDone = nullptr;
-static Fn_OutlinePano_SetRolloverTopic S_orig_Pano_SetRolloverTopic = nullptr;
 
 // ============================================================================
 // Plugin Global State & Cached Hierarchy Data
@@ -298,7 +297,6 @@ static int16_t S_dropTargetBoxLeft = 0;
 static int16_t S_dropTargetBoxRight = 0;
 
 // Option+Hover live frame preview state & LRU thumbnail cache
-static void*    S_hoverTopic = nullptr;
 static int32_t  S_previewTargetCompId = 0;
 static int32_t  S_previewTargetLayerId = 0;
 static int8_t   S_previewTargetLabel = 15;
@@ -675,9 +673,26 @@ static void RefreshCompCacheIfNeeded(bool force) {
         }
     }
 
+    bool compChanged = (S_cachedCompId != (int32_t)compId);
     S_groups = std::move(newGroups);
     S_layerMap = std::move(newMap);
-    S_hoverTopic = nullptr;
+    if (compChanged) {
+        S_visibleRows.clear();
+        HideHoverPreview();
+    } else {
+        // Keep surviving rows' latest geometry across partial dirty-rect redraws and sync metadata
+        S_visibleRows.erase(
+            std::remove_if(S_visibleRows.begin(), S_visibleRows.end(), [](VisibleRowInfo& vr) {
+                auto it = S_layerMap.find(vr.beeLayer);
+                if (it == S_layerMap.end()) return true;
+                vr.compId = it->second.compId;
+                vr.layerId = it->second.layerId;
+                vr.isPrecomp = it->second.isPrecomp;
+                vr.isExpandedHeader = it->second.isExpandedHeader;
+                return false;
+            }),
+            S_visibleRows.end());
+    }
     S_loggedFirstDraw = false;
     LogMsg("[Cache] comp=%d layers=%zu groups=%zu", S_cachedCompId, S_layerMap.size(), S_groups.size());
 
@@ -957,16 +972,19 @@ static bool RenderPrecompThumbnail(
                 }
 
                 CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
-                CGImageRef cgImg = CGImageCreate(
+                // CFDataCreate copies pixel bytes safely so CGImage never points at freed vector storage!
+                CFDataRef cfData = CFDataCreate(kCFAllocatorDefault, rgba.data(), (CFIndex)rgba.size());
+                CGDataProviderRef prov = cfData ? CGDataProviderCreateWithCFData(cfData) : nullptr;
+                CGImageRef cgImg = prov ? CGImageCreate(
                     (size_t)w, (size_t)h, 8, 32, (size_t)w * 4, cs,
                     kCGBitmapByteOrderDefault | kCGImageAlphaNoneSkipLast,
-                    prov, nullptr, true, kCGRenderingIntentDefault);
+                    prov, nullptr, true, kCGRenderingIntentDefault) : nullptr;
                 if (cgImg) {
                     renderedImg = [[[NSImage alloc] initWithCGImage:cgImg size:NSMakeSize((CGFloat)w, (CGFloat)h)] autorelease];
                     CGImageRelease(cgImg);
                 }
-                CGDataProviderRelease(prov);
+                if (prov) CGDataProviderRelease(prov);
+                if (cfData) CFRelease(cfData);
                 CGColorSpaceRelease(cs);
             }
         }
@@ -1057,10 +1075,15 @@ static void ExecuteQueuedHoverPreview() {
 
     PositionPreviewPanelNearMouse(panelW, panelH);
     [S_previewPanel orderFrontRegardless];
+    LogMsg("[Preview] shown comp=%d layer=%d size=%.0fx%.0f", S_previewTargetCompId, S_previewTargetLayerId, panelW, panelH);
 }
 
 static void UpdateHoverPreviewFromCurrentMouse() {
-    if (!S_visualsEnabled || S_inLayerDrag || !S_hoverTopic || S_visibleRows.empty()) {
+    if (!S_visualsEnabled || S_inLayerDrag || !S_lastPano || !S_viewGetLocalMouse || S_visibleRows.empty()) {
+        HideHoverPreview();
+        return;
+    }
+    if (![NSApp isActive] || [NSEvent pressedMouseButtons] != 0) {
         HideHoverPreview();
         return;
     }
@@ -1072,25 +1095,20 @@ static void UpdateHoverPreviewFromCurrentMouse() {
         return;
     }
 
-    // Verify S_hoverTopic is a visible CLOSED precomp row from the latest frame
+    // Query exact mouse position in CTLOutlinePano local coordinates (same space as fullRow & iconRect!)
+    M_Point pt = S_viewGetLocalMouse(S_lastPano);
+
+    // Find any visible CLOSED precomp whose folder icon contains pt
     const VisibleRowInfo* hitRow = nullptr;
     for (const auto& r : S_visibleRows) {
-        if (r.tlLayer == S_hoverTopic && r.isPrecomp && !r.isExpandedHeader && r.hasIconRect) {
+        if (!r.isPrecomp || r.isExpandedHeader || !r.hasIconRect) continue;
+        if (pt.v >= r.fullRow.top - 1 && pt.v <= r.fullRow.bottom + 1 &&
+            pt.h >= r.iconRect.left - 6 && pt.h <= r.iconRect.right + 14) {
             hitRow = &r;
             break;
         }
     }
     if (!hitRow) {
-        HideHoverPreview();
-        return;
-    }
-
-    M_Point pt = CallTLLayerGetLocalMouse(S_hoverTopic);
-    bool overIcon = (pt.h >= hitRow->iconRect.left - 4 &&
-                     pt.h <= hitRow->iconRect.right + 12 &&
-                     pt.v >= hitRow->fullRow.top &&
-                     pt.v <= hitRow->fullRow.bottom);
-    if (!overIcon) {
         HideHoverPreview();
         return;
     }
@@ -1342,9 +1360,6 @@ static void Hook_TLLayer_GetRenameInfo(void* self, int16_t a1, void* renameInfo)
 }
 
 static void Hook_TLLayer_Draw(void* self, void* drawbot) {
-    if (!S_tlLayerVptr && self) {
-        S_tlLayerVptr = *(void**)self;
-    }
     S_orig_TLLayer_Draw(self, drawbot);
 
     if (!S_visualsEnabled || !drawbot || !S_paintRectF) return;
@@ -1444,26 +1459,14 @@ static void Hook_TLLayer_Draw(void* self, void* drawbot) {
 
 static void Hook_Pano_Dispose(void* self) {
     if (S_lastPano == self) S_lastPano = nullptr;
-    S_hoverTopic = nullptr;
     S_visibleRows.clear();
     HideHoverPreview();
     S_orig_Pano_Dispose(self);
 }
 
-static void Hook_Pano_SetRolloverTopic(void* self, void* topicPane, int16_t subpane, int32_t btnClass) {
-    S_orig_Pano_SetRolloverTopic(self, topicPane, subpane, btnClass);
-    if (topicPane && S_tlLayerVptr && *(void**)topicPane == S_tlLayerVptr) {
-        S_hoverTopic = topicPane;
-    } else {
-        S_hoverTopic = nullptr;
-    }
-    UpdateHoverPreviewFromCurrentMouse();
-}
-
 static void Hook_Pano_Draw(void* self, void* drawbot, M_Rect* dirtyRect) {
     S_lastPano = self;
     S_inPanoDraw = true;
-    S_visibleRows.clear();
     S_frameBoxes.clear();
     if (S_visualsEnabled && !S_groups.empty()) {
         S_frameBoxes.resize(S_groups.size());
@@ -1744,6 +1747,7 @@ static bool InstallTimelineHooks() {
     S_getTopicBackColor  = (Fn_GetTopicBackColor)dlsym(RTLD_DEFAULT, "_ZN2ae13skinutilities8timeline17GetTopicBackColorEb");
     S_getClickCount      = (Fn_MouseEvent_GetClickCount)dlsym(RTLD_DEFAULT, "_ZNK5dvaui2ui10MouseEvent13GetClickCountEv");
     S_isContextClick     = (Fn_MouseEvent_IsContextClick)dlsym(RTLD_DEFAULT, "_ZNK5dvaui2ui10MouseEvent18IsContextMenuClickEv");
+    S_viewGetLocalMouse  = (Fn_CView_GetLocalMouse)dlsym(RTLD_DEFAULT, "_ZN5CView13GetLocalMouseEv");
 
     if (!S_vtbl_TLLayer || !S_vtbl_Pano || !S_paintRectF) {
         LogMsg("[Hooks] Missing required symbols (vtbl_TLLayer=%p vtbl_Pano=%p paintRectF=%p) -> fallback mode",
@@ -1813,19 +1817,10 @@ static bool InstallTimelineHooks() {
         LogMsg("[Hooks] DragReorder anchors did not match -> skipping drop-into-folder hook safely");
     }
 
-    // Anchor-verified optional hook: Rollover tracking for Option+Hover preview
-    // Verified via exported secondary-vtable boundary anchors at [256] (typeinfo) & [259] (thunk GetSupervisor)
-    void* anchorPanoTI  = dlsym(RTLD_DEFAULT, "_ZTI14CTLOutlinePano");
-    void* anchorPanoSup = dlsym(RTLD_DEFAULT, "_ZThn48_N11CBureaucrat13GetSupervisorEv");
-    if (anchorPanoTI && anchorPanoSup &&
-        S_vtbl_Pano[256] == anchorPanoTI &&
-        S_vtbl_Pano[259] == anchorPanoSup &&
-        S_vtbl_Pano[kSlot_Pano_SetRolloverTopic] != nullptr) {
-        S_orig_Pano_SetRolloverTopic = (Fn_OutlinePano_SetRolloverTopic)S_vtbl_Pano[kSlot_Pano_SetRolloverTopic];
-        S_vtbl_Pano[kSlot_Pano_SetRolloverTopic] = (void*)Hook_Pano_SetRolloverTopic;
-        LogMsg("[Hooks] Installed SetRolloverTopic hook for Option+Hover preview!");
+    if (S_viewGetLocalMouse) {
+        LogMsg("[Hooks] Resolved CView::GetLocalMouse for Option+Hover preview!");
     } else {
-        LogMsg("[Hooks] CTLOutlinePano rollover anchors did not match -> skipping hover preview hook safely");
+        LogMsg("[Hooks] CView::GetLocalMouse not found -> hover preview disabled safely");
     }
 
     S_hooksInstalled = true;
@@ -1848,13 +1843,11 @@ static void RestoreTimelineHooks() {
         if (S_orig_TLLayer_DoubleClick)        S_vtbl_TLLayer[kSlot_TLLayer_DoubleClick]         = (void*)S_orig_TLLayer_DoubleClick;
     }
     if (S_vtbl_Pano) {
-        if (S_orig_Pano_Dispose)          S_vtbl_Pano[kSlot_Pano_Dispose]          = (void*)S_orig_Pano_Dispose;
-        if (S_orig_Pano_Draw)             S_vtbl_Pano[kSlot_Pano_Draw]             = (void*)S_orig_Pano_Draw;
-        if (S_orig_Pano_DrawDone)         S_vtbl_Pano[kSlot_Pano_DrawDone]         = (void*)S_orig_Pano_DrawDone;
-        if (S_orig_Pano_SetRolloverTopic) S_vtbl_Pano[kSlot_Pano_SetRolloverTopic] = (void*)S_orig_Pano_SetRolloverTopic;
+        if (S_orig_Pano_Dispose)  S_vtbl_Pano[kSlot_Pano_Dispose]  = (void*)S_orig_Pano_Dispose;
+        if (S_orig_Pano_Draw)     S_vtbl_Pano[kSlot_Pano_Draw]     = (void*)S_orig_Pano_Draw;
+        if (S_orig_Pano_DrawDone) S_vtbl_Pano[kSlot_Pano_DrawDone] = (void*)S_orig_Pano_DrawDone;
     }
     S_lastPano = nullptr;
-    S_hoverTopic = nullptr;
     S_hooksInstalled = false;
     LogMsg("[Hooks] Restored original vtables cleanly.");
 }
