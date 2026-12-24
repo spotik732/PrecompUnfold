@@ -15,6 +15,9 @@ mkdir -p "$BUILD_BUNDLE/Contents/Resources"
 echo "[1/5] Compiling PrecompUnfold.mm (arm64)..."
 clang++ -std=c++17 -O2 -arch arm64 -bundle \
   -D__MACH__ \
+  -ffile-prefix-map="$PROJ_DIR=." \
+  -ffile-prefix-map="$SDK=AE_SDK" \
+  -ffile-prefix-map="$HOME=~" \
   -I"$SDK/Headers" \
   -I"$SDK/Headers/SP" \
   -I"$SDK/Headers/Win" \

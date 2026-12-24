@@ -1,7 +1,7 @@
 // PrecompUnfold.mm
 // Native macOS (arm64) AEGP Plugin for Adobe After Effects 2025
 // Unfolds & folds Precomps inline in AE's native Timeline panel with
-// Group Therapy-style visuals: real indentation, clickable open/closed
+// collapsible folder visuals: real indentation, clickable open/closed
 // folder icons, tinted washes, and continuous label-colored group outlines.
 
 #import <Cocoa/Cocoa.h>
@@ -626,7 +626,7 @@ static void ScheduleAction(PendingOp op, int32_t compId, int32_t layerId, bool a
 }
 
 // ============================================================================
-// Custom Crisp Vector Folder Icon Drawing (Group Therapy Style)
+// Custom Crisp Vector Folder Icon Drawing
 // ============================================================================
 
 static void DrawFolderIcon(void* drawbot, const M_Rect& iconRect, int8_t labelIdx, bool isExpanded, bool isSelected) {
@@ -658,7 +658,7 @@ static void DrawFolderIcon(void* drawbot, const M_Rect& iconRect, int8_t labelId
     ColorRGBA white{0.96f, 0.96f, 0.97f, 1.0f};
 
     if (isExpanded) {
-        // OPEN FOLDER (matches Group Therapy expanded icon: top tab + darker back + angled lighter open front flap)
+        // OPEN FOLDER (top tab + darker back + angled lighter open front flap)
         ColorRGBA backCol  = LerpColor(neutralBack, lbl, 0.42f, 0.92f);
         ColorRGBA frontCol = LerpColor(white, lbl, 0.35f, 0.98f);
         ColorRGBA edgeCol  = LerpColor(white, lbl, 0.18f, 0.95f);
@@ -852,7 +852,7 @@ static void Hook_TLLayer_Draw(void* self, void* drawbot) {
         }
     }
 
-    // 2. Paint soft translucent Group Therapy row wash (never covering right-side switches)
+    // 2. Paint soft translucent row wash (never covering right-side switches)
     if (info.innerGroupDepth >= 0) {
         double inset = info.innerGroupDepth * 2.0;
         double x0 = (double)boxLeft + inset;
@@ -1230,42 +1230,29 @@ extern "C" __attribute__((visibility("default"))) A_Err EntryPointFunc(
     struct SPBasicSuite* pica_basicP,
     A_long major_versionL,
     A_long minor_versionL,
-    const A_char* file_pathZ,
-    const A_char* res_pathZ,
     AEGP_PluginID aegp_plugin_id,
-    void* global_refconPV)
+    AEGP_GlobalRefcon* global_refconP)
 {
+    (void)major_versionL;
+    (void)minor_versionL;
+    (void)global_refconP;
     A_Err err = A_Err_NONE;
     sP = pica_basicP;
+    S_my_id = aegp_plugin_id;
 
     // Locate bundled core ExtendScript inside PrecompUnfold.plugin/Contents/Resources/
-    if (res_pathZ && res_pathZ[0] != '\0') {
-        std::string rpath(res_pathZ);
-        // On macOS AE passes .../PrecompUnfold.plugin/Contents/Resources or .../PrecompUnfold.rsrc
-        size_t slash = rpath.find_last_of('/');
-        if (rpath.size() > 5 && rpath.substr(rpath.size() - 5) == ".rsrc" && slash != std::string::npos) {
-            rpath = rpath.substr(0, slash);
-        }
-        S_coreScriptPath = rpath + "/precomp_unfold_core.jsx";
-    }
-    if (S_coreScriptPath.empty() || access(S_coreScriptPath.c_str(), R_OK) != 0) {
-        // Fallback via dladdr on our own binary path
-        Dl_info selfInfo{};
-        if (dladdr((void*)&EntryPointFunc, &selfInfo) && selfInfo.dli_fname) {
-            std::string binPath(selfInfo.dli_fname);
-            size_t pos = binPath.rfind("/MacOS/");
-            if (pos != std::string::npos) {
-                S_coreScriptPath = binPath.substr(0, pos) + "/Resources/precomp_unfold_core.jsx";
-            }
+    Dl_info selfInfo{};
+    if (dladdr((void*)&EntryPointFunc, &selfInfo) && selfInfo.dli_fname) {
+        std::string binPath(selfInfo.dli_fname);
+        size_t pos = binPath.rfind("/MacOS/");
+        if (pos != std::string::npos) {
+            S_coreScriptPath = binPath.substr(0, pos) + "/Resources/precomp_unfold_core.jsx";
         }
     }
 
     LogMsg("=== PrecompUnfold Init (script=%s) ===", S_coreScriptPath.c_str());
 
     AEGP_SuiteHandler suites(pica_basicP);
-
-    ERR(suites.UtilitySuite6()->AEGP_RegisterWithAEGP(
-        reinterpret_cast<AEGP_GlobalRefcon>(global_refconPV), "PrecompUnfold", &S_my_id));
 
     // Register menu commands under Layer menu
     ERR(suites.CommandSuite1()->AEGP_GetUniqueCommand(&S_cmdToggle));
@@ -1287,7 +1274,7 @@ extern "C" __attribute__((visibility("default"))) A_Err EntryPointFunc(
     ERR(suites.RegisterSuite5()->AEGP_RegisterIdleHook(S_my_id, IdleHook, NULL));
     ERR(suites.RegisterSuite5()->AEGP_RegisterDeathHook(S_my_id, DeathHook, NULL));
 
-    // Install native Group Therapy timeline rendering & icon-click hooks
+    // Install native timeline rendering & icon-click hooks
     InstallTimelineHooks();
 
     // Install local hotkey monitor: Option+E (toggle) and Option+Shift+E (fold all)
