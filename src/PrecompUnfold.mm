@@ -178,6 +178,7 @@ struct PendingAction {
 
 static PendingAction S_pending;
 static bool          S_forceRefresh = true;
+static bool          S_pendingUndoFlag = false;
 static uint64_t      S_lastFingerprint = 0;
 static int32_t       S_cachedCompId = 0;
 
@@ -508,8 +509,11 @@ static void RefreshCompCacheIfNeeded(bool force) {
 
     // Query ExtendScript core for expanded group hierarchy tags (only when fingerprint changed)
     EnsureCoreScriptLoaded();
+    bool wasUndo = S_pendingUndoFlag;
+    S_pendingUndoFlag = false;
     std::string scanCmd = "(typeof __PU_scanComp === 'function') ? __PU_scanComp(" +
-                          std::to_string((int32_t)compId) + ") : '';";
+                          std::to_string((int32_t)compId) + ", " +
+                          (wasUndo ? "true" : "false") + ") : '';";
     std::string scanOut = RunExtendScript(scanCmd);
 
     std::vector<GroupDef> newGroups;
@@ -1191,6 +1195,9 @@ static A_Err CommandHook(
     }
 
     // Any other AE command (Undo, Redo, Open, Duplicate, Delete, etc.) -> mark cache dirty
+    if (command == 16 || command == 2371) {
+        S_pendingUndoFlag = true;
+    }
     S_forceRefresh = true;
     return A_Err_NONE;
 }

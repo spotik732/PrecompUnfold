@@ -59,6 +59,10 @@ static HHOOK S_keyboardHook = nullptr;
 
 static std::atomic<int> S_pendingOp{0};
 static bool S_coreScriptLoaded = false;
+static bool S_forceRefresh = false;
+static bool S_pendingUndoFlag = false;
+static int32_t S_cachedCompId = 0;
+static uint64_t S_lastFingerprint = 0;
 
 // ============================================================================
 // Logging (%TEMP%\precomp_unfold.log)
@@ -264,6 +268,82 @@ static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
 }
 
 // ============================================================================
+// Fast Structural Fingerprint Tracker (tracks live layer reordering / adoption)
+// ============================================================================
+
+static inline uint64_t MixHash(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static void SyncCompStructureIfNeeded(bool force) {
+    if (!sP) return;
+    AEGP_SuiteHandler suites(sP);
+
+    AEGP_ItemH activeItem = nullptr;
+    if (suites.ItemSuite9()->AEGP_GetActiveItem(&activeItem) != A_Err_NONE || !activeItem) {
+        if (S_cachedCompId != 0) {
+            S_cachedCompId = 0;
+            S_lastFingerprint = 0;
+        }
+        return;
+    }
+
+    AEGP_ItemType itemType = AEGP_ItemType_NONE;
+    if (suites.ItemSuite9()->AEGP_GetItemType(activeItem, &itemType) != A_Err_NONE ||
+        itemType != AEGP_ItemType_COMP) {
+        return;
+    }
+
+    A_long compId = 0;
+    suites.ItemSuite9()->AEGP_GetItemID(activeItem, &compId);
+
+    AEGP_CompH compH = nullptr;
+    if (suites.CompSuite11()->AEGP_GetCompFromItem(activeItem, &compH) != A_Err_NONE || !compH) {
+        return;
+    }
+
+    A_long numLayers = 0;
+    if (suites.LayerSuite9()->AEGP_GetCompNumLayers(compH, &numLayers) != A_Err_NONE) {
+        return;
+    }
+
+    uint64_t fp = MixHash(0x5055464f4c44ULL, static_cast<uint64_t>(compId));
+    fp = MixHash(fp, static_cast<uint64_t>(numLayers));
+
+    for (A_long i = 0; i < numLayers; ++i) {
+        AEGP_LayerH lyrH = nullptr;
+        if (suites.LayerSuite9()->AEGP_GetCompLayerByIndex(compH, i, &lyrH) != A_Err_NONE || !lyrH) {
+            continue;
+        }
+        AEGP_LayerIDVal lyrId = 0;
+        suites.LayerSuite9()->AEGP_GetLayerID(lyrH, &lyrId);
+
+        AEGP_LayerH parentH = nullptr;
+        suites.LayerSuite9()->AEGP_GetLayerParent(lyrH, &parentH);
+
+        fp = MixHash(fp, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lyrH)));
+        fp = MixHash(fp, static_cast<uint64_t>(lyrId));
+        fp = MixHash(fp, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(parentH)));
+    }
+
+    if (!force && compId == S_cachedCompId && fp == S_lastFingerprint) {
+        return;
+    }
+
+    S_cachedCompId = static_cast<int32_t>(compId);
+    S_lastFingerprint = fp;
+
+    EnsureCoreScriptLoaded();
+    bool wasUndo = S_pendingUndoFlag;
+    S_pendingUndoFlag = false;
+    std::string cmd = "(typeof __PU_scanComp === 'function') ? __PU_scanComp(" +
+                      std::to_string(S_cachedCompId) + ", " +
+                      (wasUndo ? "true" : "false") + ") : '';";
+    RunExtendScript(cmd.c_str());
+}
+
+// ============================================================================
 // AEGP Hooks
 // ============================================================================
 
@@ -277,8 +357,12 @@ static A_Err IdleHook(
     try {
         if (S_pendingOp.load(std::memory_order_acquire) != static_cast<int>(PendingOp::None)) {
             ProcessPendingAction();
+            S_forceRefresh = true;
             if (max_sleepPL) *max_sleepPL = 1;
         }
+        bool force = S_forceRefresh;
+        S_forceRefresh = false;
+        SyncCompStructureIfNeeded(force);
     } catch (...) {
         LogMsg("[IdleHook] Caught exception");
     }
@@ -308,6 +392,10 @@ static A_Err CommandHook(
         if (handledPB) *handledPB = TRUE;
         return A_Err_NONE;
     }
+    if (command == 16 || command == 2371) {
+        S_pendingUndoFlag = true;
+    }
+    S_forceRefresh = true;
     return A_Err_NONE;
 }
 

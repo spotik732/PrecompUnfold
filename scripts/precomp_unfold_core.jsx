@@ -297,23 +297,362 @@
         return newLyr;
     }
 
-    // Compute exact span (last owned layer index) of an expanded Header layer at hIdx.
-    function _findHeaderBlockEnd(comp, hIdx, gid) {
-        var owned = {};
-        owned[gid] = true;
-        var lastIdx = hIdx;
-        var n = comp.numLayers;
-        for (var i = hIdx + 1; i <= n; i++) {
-            var tag = _parseTag(comp.layer(i).comment);
-            if (!tag) continue;
-            if (tag.type === "C" && tag.gid && owned[tag.gid]) {
-                lastIdx = i;
-            } else if (tag.type === "H" && tag.pgid && owned[tag.pgid]) {
-                if (tag.gid) owned[tag.gid] = true;
-                lastIdx = i;
+    // =========================================================================
+    // Live Group Membership & Reorder / Adoption / Eviction Resolver
+    // Stored in $.global.__PU_mem so dragging/reordering NEVER pollutes AE Undo!
+    // =========================================================================
+    if (!$.global.__PU_mem) {
+        $.global.__PU_mem = {};
+    }
+
+    function _getCompState(compId) {
+        var key = String(compId);
+        if (!$.global.__PU_mem[key]) {
+            $.global.__PU_mem[key] = {
+                prevIds: null,
+                members: {},
+                evicted: {},
+                history: []
+            };
+        }
+        return $.global.__PU_mem[key];
+    }
+
+    function _cloneSetMap(src) {
+        var dst = {};
+        for (var g in src) {
+            if (!src.hasOwnProperty(g)) continue;
+            dst[g] = {};
+            for (var k in src[g]) {
+                if (src[g].hasOwnProperty(k) && src[g][k]) {
+                    dst[g][k] = true;
+                }
             }
         }
-        return lastIdx;
+        return dst;
+    }
+
+    function _arraysEqual(a, b) {
+        if (!a || !b || a.length !== b.length) return false;
+        for (var i = 0; i < a.length; i++) {
+            if (a[i] !== b[i]) return false;
+        }
+        return true;
+    }
+
+    function _resolveCompGroups(comp, isUndo) {
+        var state = _getCompState(comp.id);
+        var n = comp.numLayers;
+        var tags = new Array(n + 1);
+        var currIds = new Array(n);
+        var idToIdx = {};
+        var selSet = {};
+        var headers = [];
+        var gidToHeader = {};
+
+        var i, h, g, k;
+        for (i = 1; i <= n; i++) {
+            var lyr = comp.layer(i);
+            var lid = lyr.id;
+            currIds[i - 1] = lid;
+            idToIdx[lid] = i;
+            try { if (lyr.selected) selSet[lid] = true; } catch (eSel) {}
+            var tag = _parseTag(lyr.comment);
+            tags[i] = tag;
+            if (tag && tag.type === "H" && tag.gid) {
+                var hObj = {
+                    idx: i,
+                    id: lid,
+                    gid: tag.gid,
+                    pgid: tag.pgid || "",
+                    label: lyr.label,
+                    endIdx: i,
+                    depth: 0
+                };
+                headers.push(hObj);
+                gidToHeader[tag.gid] = hObj;
+            }
+        }
+
+        var hadPrev = !!(state.prevIds && state.prevIds.length > 0);
+        var orderChanged = hadPrev && !_arraysEqual(state.prevIds, currIds);
+        var prevIdSet = {};
+        if (hadPrev) {
+            for (i = 0; i < state.prevIds.length; i++) {
+                prevIdSet[state.prevIds[i]] = true;
+            }
+        }
+
+        // If AE Undo reverted the exact layer order of a previous move, restore previous membership snapshot
+        var restoredUndo = false;
+        if (isUndo && orderChanged && state.history.length > 0) {
+            var topSnap = state.history[state.history.length - 1];
+            if (_arraysEqual(topSnap.prevIds, currIds)) {
+                state.history.pop();
+                state.members = _cloneSetMap(topSnap.members);
+                state.evicted = _cloneSetMap(topSnap.evicted);
+                restoredUndo = true;
+            }
+        }
+
+        // Snapshot membership before processing a new order change
+        if (!restoredUndo && orderChanged) {
+            state.history.push({
+                prevIds: state.prevIds.slice(0),
+                members: _cloneSetMap(state.members),
+                evicted: _cloneSetMap(state.evicted)
+            });
+            if (state.history.length > 32) {
+                state.history.shift();
+            }
+        }
+
+        // Prune dead gids and deleted layer IDs
+        for (g in state.members) {
+            if (!state.members.hasOwnProperty(g)) continue;
+            if (!gidToHeader[g]) {
+                delete state.members[g];
+            } else {
+                for (k in state.members[g]) {
+                    if (state.members[g].hasOwnProperty(k) && !idToIdx[k]) {
+                        delete state.members[g][k];
+                    }
+                }
+            }
+        }
+        for (g in state.evicted) {
+            if (!state.evicted.hasOwnProperty(g)) continue;
+            if (!gidToHeader[g]) {
+                delete state.evicted[g];
+            } else {
+                for (k in state.evicted[g]) {
+                    if (state.evicted[g].hasOwnProperty(k) && !idToIdx[k]) {
+                        delete state.evicted[g][k];
+                    }
+                }
+            }
+        }
+
+        for (h = 0; h < headers.length; h++) {
+            var hg = headers[h].gid;
+            if (!state.members[hg]) state.members[hg] = {};
+            if (!state.evicted[hg]) state.evicted[hg] = {};
+        }
+
+        // Seed membership from live comment tags (respecting explicit evictions; ignoring orphan tags)
+        for (i = 1; i <= n; i++) {
+            var t = tags[i];
+            if (!t) continue;
+            var idKey = currIds[i - 1];
+            if (t.type === "C" && t.gid && gidToHeader[t.gid]) {
+                // If an evicted tagged child is dragged right back under its own header (hIdx+1), re-admit it
+                if (!restoredUndo && state.evicted[t.gid][idKey] && selSet[idKey] && i === gidToHeader[t.gid].idx + 1) {
+                    delete state.evicted[t.gid][idKey];
+                }
+                if (!state.evicted[t.gid][idKey]) {
+                    state.members[t.gid][idKey] = true;
+                }
+            } else if (t.type === "H" && t.pgid && gidToHeader[t.pgid]) {
+                if (!restoredUndo && state.evicted[t.pgid][idKey] && selSet[idKey] && i === gidToHeader[t.pgid].idx + 1) {
+                    delete state.evicted[t.pgid][idKey];
+                }
+                if (!state.evicted[t.pgid][idKey]) {
+                    state.members[t.pgid][idKey] = true;
+                }
+            }
+        }
+
+        // Compute header nesting depth (ignoring evicted parent links)
+        for (h = 0; h < headers.length; h++) {
+            var curH = headers[h];
+            var d = 0;
+            var p = curH.pgid;
+            var childId = curH.id;
+            var safety = 0;
+            while (p && gidToHeader[p] && !state.evicted[p][childId] && safety++ < 16) {
+                d++;
+                childId = gidToHeader[p].id;
+                p = gidToHeader[p].pgid;
+            }
+            curH.depth = d;
+        }
+
+        // Helper: collect all transitive owned gids under rootGid (including rootGid)
+        function _collectOwnedGids(rootGid) {
+            var owned = {};
+            owned[rootGid] = true;
+            var changed = true;
+            var guard = 0;
+            while (changed && guard++ < 16) {
+                changed = false;
+                for (var hi = 0; hi < headers.length; hi++) {
+                    var hh = headers[hi];
+                    if (owned[hh.gid]) continue;
+                    for (var og in owned) {
+                        if (owned.hasOwnProperty(og) && state.members[og] && state.members[og][hh.id]) {
+                            owned[hh.gid] = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return owned;
+        }
+
+        function _isOwnedBy(ownedGids, layerId) {
+            for (var og in ownedGids) {
+                if (ownedGids.hasOwnProperty(og) && state.members[og] && state.members[og][layerId]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Process headers innermost-first (deepest depth first, then bottom-most index first)
+        var procOrder = headers.slice(0);
+        procOrder.sort(function (a, b) {
+            if (b.depth !== a.depth) return b.depth - a.depth;
+            return b.idx - a.idx;
+        });
+
+        for (h = 0; h < procOrder.length; h++) {
+            var hdr = procOrder[h];
+            var gid = hdr.gid;
+            var hIdx = hdr.idx;
+
+            // Rule A: Any member moved ABOVE its header leaves the folder
+            var toEvictAbove = [];
+            for (k in state.members[gid]) {
+                if (state.members[gid].hasOwnProperty(k) && state.members[gid][k]) {
+                    if (idToIdx[k] && idToIdx[k] < hIdx) {
+                        toEvictAbove.push(k);
+                    }
+                }
+            }
+            for (i = 0; i < toEvictAbove.length; i++) {
+                delete state.members[gid][toEvictAbove[i]];
+                state.evicted[gid][toEvictAbove[i]] = true;
+            }
+
+            if (!restoredUndo) {
+                // Rule B: Analyze any non-member gap between hIdx and the last owned member below hIdx
+                var passGuard = 0;
+                while (passGuard++ < 8) {
+                    var owned = _collectOwnedGids(gid);
+                    var maxOwned = hIdx;
+                    for (i = hIdx + 1; i <= n; i++) {
+                        if (_isOwnedBy(owned, currIds[i - 1])) {
+                            maxOwned = i;
+                        }
+                    }
+                    if (maxOwned <= hIdx) break;
+
+                    // Find first non-member gap inside [hIdx+1 .. maxOwned]
+                    var gapStart = -1;
+                    var gapEnd = -1;
+                    for (i = hIdx + 1; i <= maxOwned; i++) {
+                        if (!_isOwnedBy(owned, currIds[i - 1])) {
+                            gapStart = i;
+                            gapEnd = i;
+                            while (gapEnd + 1 <= maxOwned && !_isOwnedBy(owned, currIds[gapEnd])) {
+                                gapEnd++;
+                            }
+                            break;
+                        }
+                    }
+                    if (gapStart === -1) break; // Contiguous block: all layers inside [hIdx+1..maxOwned] are members!
+
+                    // Inspect gap layers and owned layers after the gap
+                    var gapHasNew = false;
+                    var gapHasSel = false;
+                    var gapHasUnownedHeader = false;
+                    for (i = gapStart; i <= gapEnd; i++) {
+                        var gId = currIds[i - 1];
+                        if (hadPrev && !prevIdSet[gId]) gapHasNew = true;
+                        if (selSet[gId]) gapHasSel = true;
+                        if (tags[i] && tags[i].type === "H" && !owned[tags[i].gid]) {
+                            gapHasUnownedHeader = true;
+                        }
+                    }
+
+                    var afterSelIds = [];
+                    for (i = gapEnd + 1; i <= maxOwned; i++) {
+                        var aId = currIds[i - 1];
+                        if (_isOwnedBy(owned, aId) && selSet[aId]) {
+                            afterSelIds.push(aId);
+                        }
+                    }
+
+                    if (hadPrev && !gapHasNew && !gapHasSel && afterSelIds.length > 0) {
+                        // Selected member(s) were explicitly dragged DOWN past existing unselected outside layer(s) -> EVICT!
+                        for (i = 0; i < afterSelIds.length; i++) {
+                            var evId = afterSelIds[i];
+                            delete state.members[gid][evId];
+                            state.evicted[gid][evId] = true;
+                            // If evicted from an inner folder into a parent folder right below a parent sibling, adopt into parent
+                            if (hdr.pgid && gidToHeader[hdr.pgid] && !state.evicted[hdr.pgid][hdr.id]) {
+                                var gapInParent = false;
+                                var pOwned = _collectOwnedGids(hdr.pgid);
+                                for (var gi2 = gapStart; gi2 <= gapEnd; gi2++) {
+                                    if (_isOwnedBy(pOwned, currIds[gi2 - 1])) {
+                                        gapInParent = true;
+                                        break;
+                                    }
+                                }
+                                if (gapInParent) {
+                                    state.members[hdr.pgid][evId] = true;
+                                    delete state.evicted[hdr.pgid][evId];
+                                }
+                            }
+                        }
+                    } else if (!gapHasUnownedHeader) {
+                        // Layer(s) were created, pasted, or dragged INTO this folder -> ADOPT into gid!
+                        for (i = gapStart; i <= gapEnd; i++) {
+                            var adId = currIds[i - 1];
+                            state.members[gid][adId] = true;
+                            delete state.evicted[gid][adId];
+                        }
+                    } else {
+                        // Gap contains an unrelated open folder header: stop expanding past it
+                        for (i = gapEnd + 1; i <= maxOwned; i++) {
+                            var blkId = currIds[i - 1];
+                            if (state.members[gid][blkId]) {
+                                delete state.members[gid][blkId];
+                                state.evicted[gid][blkId] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Final endIdx for this header
+            var finalOwned = _collectOwnedGids(gid);
+            var endIdx = hIdx;
+            for (i = hIdx + 1; i <= n; i++) {
+                if (_isOwnedBy(finalOwned, currIds[i - 1])) {
+                    endIdx = i;
+                }
+            }
+            hdr.endIdx = endIdx;
+        }
+
+        state.prevIds = currIds.slice(0);
+        return {
+            headers: headers,
+            gidToHeader: gidToHeader,
+            tags: tags,
+            state: state
+        };
+    }
+
+    // Compute exact span (last owned layer index) of an expanded Header layer at hIdx.
+    function _findHeaderBlockEnd(comp, hIdx, gid) {
+        var resolved = _resolveCompGroups(comp, false);
+        if (resolved.gidToHeader[gid]) {
+            return resolved.gidToHeader[gid].endIdx;
+        }
+        return hIdx;
     }
 
     function _findOtherOpenHeaderForComp(comp, compId, excludeLayerId) {
@@ -360,8 +699,23 @@
             if (!headerLyr) return { ok: false, error: "Header lost after sibling fold" };
         }
 
-        var outerPgid = (existingTag && existingTag.type === "C" && existingTag.gid) ? existingTag.gid : "";
-        var outerHp = (existingTag && existingTag.type === "C" && existingTag.hp) ? existingTag.hp : "0";
+        // Determine enclosing open group (supports both originally tagged and live-adopted precomps)
+        var preResolved = _resolveCompGroups(comp, false);
+        var outerPgid = (existingTag && existingTag.type === "C" && existingTag.gid && preResolved.gidToHeader[existingTag.gid])
+            ? existingTag.gid
+            : "";
+        if (!outerPgid) {
+            var hCurIdx = headerLyr.index;
+            var bestDepth = -1;
+            for (var eh = 0; eh < preResolved.headers.length; eh++) {
+                var candH = preResolved.headers[eh];
+                if (hCurIdx > candH.idx && hCurIdx <= candH.endIdx && candH.depth > bestDepth) {
+                    bestDepth = candH.depth;
+                    outerPgid = candH.gid;
+                }
+            }
+        }
+        var outerHp = (existingTag && existingTag.type === "C" && existingTag.hp) ? existingTag.hp : (outerPgid ? "1" : "0");
 
         var gid = _makeGroupId(headerLyr.id);
         var dt = headerLyr.startTime;
@@ -476,6 +830,21 @@
         headerLyr.comment = _appendTag(headerLyr.comment, hTag);
         if (origLocked) _setSafeLocked(headerLyr, true);
 
+        // Seed live membership state for the newly unfolded group
+        var uState = _getCompState(comp.id);
+        uState.members[gid] = {};
+        uState.evicted[gid] = {};
+        for (i = 0; i < numSrc; i++) {
+            if (copied[i]) uState.members[gid][copied[i].id] = true;
+        }
+        if (outerPgid && uState.members[outerPgid]) {
+            uState.members[outerPgid][headerLyr.id] = true;
+            if (uState.evicted[outerPgid]) delete uState.evicted[outerPgid][headerLyr.id];
+        }
+        var postIds = [];
+        for (i = 1; i <= comp.numLayers; i++) postIds.push(comp.layer(i).id);
+        uState.prevIds = postIds;
+
         return { ok: true, action: "unfold", gid: gid, count: numSrc };
     }
 
@@ -551,11 +920,12 @@
             var wasLocked = !!cLyr.locked;
             _setSafeLocked(cLyr, false);
             var cTag = _parseTag(cLyr.comment);
+            var isOrigChildOfThisGroup = !!(cTag && cTag.type === "C" && cTag.gid === gid);
 
             var curParent = null;
             try { curParent = cLyr.parent; } catch (e) { curParent = null; }
-            if (!cTag && !curParent) {
-                // Convert newly drawn untagged CompA layer into headerLyr's local space (preserving visual placement)
+            if (!isOrigChildOfThisGroup && !curParent) {
+                // Convert newly created or dragged-in CompA layer into headerLyr's local space (preserving visual placement)
                 try {
                     cLyr.parent = headerLyr;
                     curParent = cLyr.parent;
@@ -680,6 +1050,26 @@
             if (origLk) _setSafeLocked(headerLyr, true);
         }
 
+        // Strip dead [[PU:C;gid=...]] tags from any former children that were dragged out before folding
+        for (i = 1; i <= comp.numLayers; i++) {
+            var remLyr = comp.layer(i);
+            var remTag = _parseTag(remLyr.comment);
+            if (remTag && remTag.type === "C" && remTag.gid === gid) {
+                var remLocked = !!remLyr.locked;
+                if (remLocked) _setSafeLocked(remLyr, false);
+                try { remLyr.comment = _stripTag(remLyr.comment); } catch (eClean) {}
+                if (remLocked) _setSafeLocked(remLyr, true);
+            }
+        }
+
+        // Clean up live runtime state for folded gid and refresh prevIds
+        var fState = _getCompState(comp.id);
+        delete fState.members[gid];
+        delete fState.evicted[gid];
+        var postFoldIds = [];
+        for (i = 1; i <= comp.numLayers; i++) postFoldIds.push(comp.layer(i).id);
+        fState.prevIds = postFoldIds;
+
         return { ok: true, action: "fold", gid: gid, count: M };
     }
 
@@ -787,16 +1177,20 @@
                         }
                     }
                     if (precompIds.length === 0 && sel.length === 1) {
-                        var cTag = _parseTag(sel[0].comment);
-                        if (cTag && cTag.type === "C" && cTag.gid) {
-                            for (var h = 1; h <= comp.numLayers; h++) {
-                                var ht = _parseTag(comp.layer(h).comment);
-                                if (ht && ht.type === "H" && ht.gid === cTag.gid) {
-                                    precompIds.push({ id: comp.layer(h).id, open: true });
-                                    anyOpen = true;
-                                    break;
+                        var selIdx = sel[0].index;
+                        var resolvedSel = _resolveCompGroups(comp, false);
+                        var bestHdr = null;
+                        for (var h = 0; h < resolvedSel.headers.length; h++) {
+                            var ch = resolvedSel.headers[h];
+                            if (selIdx > ch.idx && selIdx <= ch.endIdx) {
+                                if (!bestHdr || ch.depth > bestHdr.depth) {
+                                    bestHdr = ch;
                                 }
                             }
+                        }
+                        if (bestHdr) {
+                            precompIds.push({ id: bestHdr.id, open: true });
+                            anyOpen = true;
                         }
                     }
 
@@ -876,8 +1270,8 @@
         return out;
     };
 
-    // Fast structural scan for C++ AEGP renderer
-    $.global.__PU_scanComp = function (compItemId) {
+    // Fast structural scan for C++ AEGP renderer & live reorder/adoption tracker
+    $.global.__PU_scanComp = function (compItemId, isUndo) {
         try {
             var comp = compItemId ? _findCompById(compItemId) : null;
             if (!comp) {
@@ -887,41 +1281,9 @@
             if (!comp) return "";
 
             var n = comp.numLayers;
-            var tags = new Array(n + 1);
-            var headers = [];
-            var gidToHeader = {};
-
-            for (var i = 1; i <= n; i++) {
-                var lyr = comp.layer(i);
-                var tag = _parseTag(lyr.comment);
-                tags[i] = tag;
-                if (tag && tag.type === "H" && tag.gid) {
-                    var hObj = {
-                        idx: i,
-                        id: lyr.id,
-                        gid: tag.gid,
-                        pgid: tag.pgid || "",
-                        label: lyr.label,
-                        endIdx: i,
-                        depth: 0
-                    };
-                    headers.push(hObj);
-                    gidToHeader[tag.gid] = hObj;
-                }
-            }
-
-            for (var h = 0; h < headers.length; h++) {
-                var curH = headers[h];
-                curH.endIdx = _findHeaderBlockEnd(comp, curH.idx, curH.gid);
-                var d = 0;
-                var p = curH.pgid;
-                var safety = 0;
-                while (p && gidToHeader[p] && safety++ < 16) {
-                    d++;
-                    p = gidToHeader[p].pgid;
-                }
-                curH.depth = d;
-            }
+            var resolved = _resolveCompGroups(comp, !!isUndo);
+            var headers = resolved.headers;
+            var tags = resolved.tags;
 
             var lines = ["COMP|" + comp.id];
             for (var g = 0; g < headers.length; g++) {
@@ -969,5 +1331,5 @@
         }
     };
 
-    $.global.__PU_CORE_VERSION = 2;
+    $.global.__PU_CORE_VERSION = 3;
 })();
